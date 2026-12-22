@@ -1,0 +1,78 @@
+window.background { background:#181818; color:#eeeeee; border-radius:12px; font-family:"Adwaita Sans",sans-serif; font-size:14px; }
+window.maximized {border-radius:0;}
+window.background .titlebar { background:transparent; border:none; box-shadow:none; }
+.bar {padding:7px 11px; border-bottom:1px solid #2b2b2b;}
+button {background:transparent; color:#c5c5ca; box-shadow:none; text-shadow:none; border:none; border-radius:7px; min-height:33px; min-width:33px; padding:0;}
+button:hover {background:#333334;color:white;}
+button:focus-visible {outline:1px solid #338AE8;outline-offset:-1px;}
+button.close:hover {background:#b14542;}
+.brand {font-weight:700;font-size:16px;}
+.lite {background:#24334a;color:#8bc0ff;border-radius:5px;padding:2px 6px;font-weight:700;font-size:11px;}
+.modes {background:#242424; padding:3px; border-radius:9px;}
+.modes button {padding:0 13px;font-size:15px;font-weight:600;}
+.modes button.selected {background:#e2e2e2;color:#141414;}
+.side {background:#202020;border-right:1px solid #2e2e2e;}
+.sidehead {padding:17px 16px 9px;font-weight:700;font-size:16px;}
+.devices {padding:0 8px 10px;}
+.device {padding:9px 10px; border-radius:9px; color:#eee;}
+.device:hover {background:#292929;}
+.device.selected {background:#323234;}
+.device-name {font-weight:500; font-size:16px;}
+.muted {color:#a2a2aa;font-size:14px;}
+.status {padding:12px 16px; border-top:1px solid #303030; font-size:14px; color:#a4a4ab;}
+.content {padding:20px 25px 19px;}
+.heading {font-size:29px;font-weight:700;letter-spacing:-0.6px;}
+.model {font-size:16px;color:#b7b7bd;}
+.stats {border-top:1px solid #303032; padding-top:14px;}
+.stat-value {font-weight:600;font-size:19px;}
+.tabbody {padding:18px 22px;}
+.headers {background:#252526;border-radius:7px;}
+.headers button {font-weight:600;}
+.headers button:first-child {padding-left:12px;}
+entry {background:#232324;color:#eee; border:1px solid #38383b; padding:4px 12px; border-radius:8px;box-shadow:none;}
+entry:focus {border-color:#599fff;}
+scrollbar,scrollbar trough {background:transparent;border:none;}
+scrollbar slider {background:#48484b;border-radius:10px;min-width:5px;min-height:22px;}
+button.paused {background:#50432d;}
+window.background {box-shadow:none;border:1px solid #313134;}
+window.maximized {border:none;}
+button.edit {font-size:14px;color:#99bdec;min-height:23px;min-width:42px;margin:9px 12px 2px 0;padding:2px 5px;}
+switch {background:#414145; border:none; min-width:40px; min-height:22px; border-radius:12px;}
+switch:checked {background:#357ee4;}
+switch slider {border-radius:50%;min-width:18px;min-height:18px;background:#f2f2f2;border:none;margin:2px;}
+.device:drop(active) {background:#304764; outline:1px solid #338AE8; outline-offset:-1px;}
+button.active-tool {background:#263c58;color:#9fcaff;outline:1px solid #426584;outline-offset:-1px;}
+button:disabled {opacity:0.35;}
+button.danger {background:#ab3935;color:white;}
+messagedialog button {padding:6px 14px;}
+.tabbody button { min-width:34px; }
+.tabbody .headers button {font-size:14px;}
+
+
+.device .muted, .reading {font-size:14px;color:#e3e3e6;}
+.total-row {background:#2c2c30;color:#fafafa;font-size:15px;font-weight:700;border-bottom:1px solid #414147;}
+.headers {border-radius:7px 7px 0 0;}
+.tabbody .headers button {font-size:14px;min-height:38px;}
+popover.background > contents {background:#252526;color:#f3f3f3;border-radius:12px;border:1px solid #404043;}
+popover.background > arrow {background:#252526;}
+.options {padding:6px 9px;}
+.options checkbutton {padding:7px 6px;border-radius:6px;color:#eee;}
+.options checkbutton:hover {background:#37373a;}
+.options checkbutton radio {margin-right:9px;}
+.options separator {background:#454547;margin:6px 0;}
+.option-head {font-weight:600;margin:6px;}
+.swatch button {min-width:28px; min-height:32px; padding:0;}
+.swatch button:hover {background:#454547;}
+.color-picker {padding:7px;}
+.color-picker entry {font-family:monospace;font-weight:600;font-size:15px;min-height:30px;}
+.color-picker entry.invalid {border-color:#f17461;}
+.color-picker button {background:#343436;}
+.color-picker button:hover {background:#48484a;}
+
+button.device-body,button.device-body:hover {color:#eee;background:transparent;}
+.reading-main,.reading,.stat-value {color:#fff;}
+popover.row-menu > contents {background:#202021;border:1px solid #39393b;border-radius:12px;padding:6px;}
+.row-menu button {padding:1px 12px;min-width:184px;min-height:33px;color:#f4f4f4;font-size:14px;}
+.row-menu button:hover {background:#39393c;}
+.row-menu image {color:#bfc2c7;}
+.row-menu separator {background:#414144;margin:4px 6px;}

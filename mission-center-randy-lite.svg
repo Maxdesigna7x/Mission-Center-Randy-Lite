@@ -1,0 +1,20 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="128" height="128" viewBox="0 0 128 128">
+  <!-- Original Task Manager icon: rounded card with three layered activity waves -->
+  <defs>
+    <clipPath id="card"><rect x="4" y="16" width="120" height="96" rx="12"/></clipPath>
+    <linearGradient id="back" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#1667c4"/><stop offset="1" stop-color="#0d4fa3"/>
+    </linearGradient>
+    <linearGradient id="mid" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#2b9ae8"/><stop offset="1" stop-color="#1a7fd6"/>
+    </linearGradient>
+    <linearGradient id="front" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#c6ecff"/><stop offset="1" stop-color="#7cc8f8"/>
+    </linearGradient>
+  </defs>
+  <g clip-path="url(#card)">
+    <rect x="4" y="16" width="120" height="96" fill="url(#back)"/>
+    <path d="M4 58 C14 58 18 40 28 40 C38 40 40 62 50 66 C60 70 64 34 76 34 C88 34 90 54 100 54 C110 54 114 48 124 48 V112 H4 Z" fill="url(#mid)"/>
+    <path d="M4 82 C16 82 20 56 32 56 C44 56 46 84 56 86 C66 88 70 58 82 58 C94 58 96 76 108 76 C116 76 120 72 124 72 V112 H4 Z" fill="url(#front)"/>
+  </g>
+</svg>
