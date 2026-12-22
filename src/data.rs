@@ -80,6 +80,9 @@ impl Sensors {
                 ));
             }
         }
+        if s.temps.iter().any(|(preferred, _)| *preferred) {
+            s.temps.retain(|(preferred, _)| *preferred);
+        }
         s
     }
     fn temperature(&self) -> Option<f64> {
@@ -274,8 +277,14 @@ pub struct Monitor {
     at: Instant,
     physical: usize,
     base: String,
+    l3: String,
     ram: String,
     net_at: Option<Instant>,
+    disk_cap: HashMap<String, String>,
+    disk_hwmon: HashMap<String, PathBuf>,
+    disk_temp: HashMap<String, f64>,
+    disk_temp_at: Option<Instant>,
+
     smart: HashMap<String, f64>,
     smart_at: Option<Instant>,
 }
@@ -417,10 +426,17 @@ impl Monitor {
                 vec!["Uso de memoria", "Disponible", "Caché"],
             ),
         ];
+        let mut disk_cap = HashMap::new();
+        let mut disk_hwmon = HashMap::new();
         for p in files("/sys/block/*") {
             let id = p.file_name().unwrap().to_string_lossy().to_string();
-            if !p.join("device").exists() || number(p.join("size")).unwrap_or(0) == 0 {
+            let size = number(p.join("size")).unwrap_or(0);
+            if !p.join("device").exists() || size == 0 {
                 continue;
+            }
+            disk_cap.insert(id.clone(), gib(size * 512));
+            if let Some(hw) = files(&format!("{}/device/hwmon*/temp1_input", p.display())).next() {
+                disk_hwmon.insert(id.clone(), hw);
             }
             let kind = if id.starts_with("nvme") {
                 "NVMe"
@@ -497,6 +513,14 @@ impl Monitor {
         let base = number("/sys/devices/system/cpu/cpu0/cpufreq/base_frequency")
             .map(|v| format!("{:.2} GHz", v as f64 / 1e6))
             .unwrap_or("—".into());
+        let l3 = format!(
+            "{} MiB",
+            key(
+                &read("/sys/devices/system/cpu/cpu0/cache/index3/size").replace("K", ""),
+                ""
+            ) / 1024
+        );
+
         let mut m = Self {
             devices: dev,
             cpu,
@@ -505,15 +529,21 @@ impl Monitor {
             at: Instant::now(),
             physical,
             base,
+            l3,
             ram: ram_info(&read("/run/udev/data/+dmi:id")),
             net_at: None,
+            disk_cap,
+            disk_hwmon,
+            disk_temp: HashMap::new(),
+            disk_temp_at: None,
+
             smart: HashMap::new(),
             smart_at: None,
         };
         m.update(None, true);
         m
     }
-    pub fn update(&mut self, gpu: Option<&Value>, initial: bool) {
+    pub fn update(&mut self, gpu: Option<&gpu::GpuSample>, initial: bool) {
         let now = Instant::now();
         let dt = now.duration_since(self.at).as_secs_f64();
         self.at = now;
@@ -523,11 +553,31 @@ impl Monitor {
         if query {
             self.net_at = Some(now)
         }
-        if gpu.is_some() && self.smart_at.is_none_or(|t| t.elapsed().as_secs() >= 30) {
-            self.smart_at = Some(now);
-            if let Some(dump) = command(&["0.7", "/usr/bin/udisksctl", "dump"]) {
-                self.smart = smart_readings(&dump)
+        if gpu.is_some() && self.disk_temp_at.is_none_or(|t| t.elapsed().as_secs() >= 4) {
+            self.disk_temp_at = Some(now);
+            self.disk_temp.clear();
+            for id in self.disk_cap.keys() {
+                let value = self.disk_hwmon.get(id).and_then(number).or_else(|| {
+                    // Sensor paths can change after suspend or a driver reload.
+                    files(&format!("/sys/block/{id}/device/hwmon*/temp1_input")).find_map(|path| {
+                        let value = number(&path)?;
+                        self.disk_hwmon.insert(id.clone(), path);
+                        Some(value)
+                    })
+                });
+                if let Some(v) = value {
+                    self.disk_temp.insert(id.clone(), v as f64 / 1000.);
+                }
             }
+        }
+        if self.disk_temp.len() < self.disk_cap.len()
+            && gpu.is_some()
+            && self.smart_at.is_none_or(|t| t.elapsed().as_secs() >= 30)
+        {
+            self.smart_at = Some(now);
+            self.smart = command(&["0.7", "/usr/bin/udisksctl", "dump"])
+                .map(|dump| smart_readings(&dump))
+                .unwrap_or_default();
         }
         let stamp = clock();
         for d in &mut self.devices {
@@ -579,17 +629,7 @@ impl Monitor {
                         ),
                         ("Hilos", self.cpu.len().saturating_sub(1).to_string()),
                         ("Frecuencia base", self.base.clone()),
-                        (
-                            "Caché L3",
-                            format!(
-                                "{} MiB",
-                                key(
-                                    &read("/sys/devices/system/cpu/cpu0/cache/index3/size")
-                                        .replace("K", ""),
-                                    ""
-                                ) / 1024
-                            ),
-                        ),
+                        ("Caché L3", self.l3.clone()),
                     ];
                 }
                 "mem" => {
@@ -624,19 +664,19 @@ impl Monitor {
                 "gpu" => {
                     d.value = pct(d.last(0));
                     if let Some(g) = gpu {
-                        if let Some(name) = g["name"].as_str() {
-                            d.model = name.into()
+                        if !g.name.is_empty() {
+                            d.model.clone_from(&g.name);
                         }
-                        if let Some(v) = g["usage"].as_f64() {
+                        if let Some(v) = g.usage {
                             d.push(0, v)
                         }
-                        d.value = pct(g["usage"].as_f64());
-                        let t = temp(g["temperature"].as_f64());
-                        if let Some(v) = g["temperature"].as_f64() {
+                        d.value = pct(g.usage);
+                        let t = temp(g.temperature);
+                        if let Some(v) = g.temperature {
                             d.push(2, v)
                         }
-                        let used = g["used_mib"].as_f64().map(|x| x as u64);
-                        let total = g["total_mib"].as_f64().map(|x| x as u64);
+                        let used = g.used_mib;
+                        let total = g.total_mib;
 
                         if let Some(v) = used {
                             d.push(1, v as f64 / 1024.)
@@ -652,27 +692,25 @@ impl Monitor {
                         } else {
                             short.into()
                         };
-                        let metric = |key: &str, unit: &str| {
-                            g[key]
-                                .as_f64()
-                                .map(|v| {
-                                    if unit == "W" {
-                                        format!("{:.1} W", v / 1000.)
-                                    } else {
-                                        format!("{:.2} GHz", v / 1000.)
-                                    }
-                                })
-                                .unwrap_or("—".into())
+                        let metric = |val: Option<f64>, unit: &str| {
+                            val.map(|v| {
+                                if unit == "W" {
+                                    format!("{:.1} W", v / 1000.)
+                                } else {
+                                    format!("{:.2} GHz", v / 1000.)
+                                }
+                            })
+                            .unwrap_or("—".into())
                         };
                         d.fields = vec![
-                            ("Reloj", metric("core", "GHz")),
-                            ("Consumo", metric("power", "W")),
+                            ("Reloj", metric(g.core, "GHz")),
+                            ("Consumo", metric(g.power, "W")),
                             ("VRAM en uso", size(used)),
-                            ("Reloj de memoria", metric("vram", "GHz")),
+                            ("Reloj de memoria", metric(g.vram, "GHz")),
                             ("Temperatura", t),
-                            ("Límite de potencia", metric("limit", "W")),
+                            ("Límite de potencia", metric(g.limit, "W")),
                             ("VRAM total", size(total)),
-                            ("Máx. de memoria", metric("max_vram", "GHz")),
+                            ("Máx. de memoria", metric(g.max_vram, "GHz")),
                         ];
                     } else {
                         d.sub = d.model.clone()
@@ -740,10 +778,10 @@ impl Monitor {
                         d.push(2, v[2] * 512.)
                     }
                     let t = temp(
-                        files(&format!("{}/device/hwmon*/temp1_input", base.display()))
-                            .find_map(number)
-                            .map(|x| x as f64 / 1000.)
-                            .or_else(|| self.smart.get(&d.id).copied()),
+                        self.disk_temp
+                            .get(&d.id)
+                            .or_else(|| self.smart.get(&d.id))
+                            .copied(),
                     );
                     d.value = pct(d.last(0));
                     d.sub = d.model.clone();
@@ -752,7 +790,10 @@ impl Monitor {
                         ("Escritura", d.last(2).map(rate).unwrap_or("—".into())),
                         (
                             "Capacidad",
-                            gib(number(base.join("size")).unwrap_or(0) * 512),
+                            self.disk_cap
+                                .get(&d.id)
+                                .cloned()
+                                .unwrap_or_else(|| "—".into()),
                         ),
                         ("Temperatura", t),
                         ("Dispositivo", d.id.clone()),
@@ -765,7 +806,7 @@ impl Monitor {
         }
     }
 }
-pub fn gpu_sample(g: &Option<gpu::Nvidia>) -> Value {
+pub fn gpu_sample(g: &Option<gpu::Nvidia>) -> gpu::GpuSample {
     gpu::sample(g)
 }
 #[cfg(test)]

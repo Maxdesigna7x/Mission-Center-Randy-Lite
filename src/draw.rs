@@ -1,5 +1,5 @@
 use crate::data::*;
-use gtk::cairo::{Context as C, FontSlant, FontWeight, LinearGradient};
+use gtk::cairo::{Context as C, FontSlant, FontWeight};
 pub fn color(c: &C, v: u32, a: f64) {
     let [r, g, b] = rgb(v);
     c.set_source_rgba(r, g, b, a)
@@ -165,45 +165,51 @@ fn timeline() {
 }
 type Traces = std::collections::HashMap<
     (usize, i32, i32),
-    ((u64, u32, u64, usize, u64, u64), gtk::cairo::ImageSurface),
+    (
+        (u64, u32, u64, usize, u64, u64),
+        gtk::cairo::ImageSurface,
+        f64,
+    ),
 >;
 thread_local! {static TRACES:std::cell::RefCell<Traces>=std::cell::RefCell::new(Traces::new());}
-fn trace(c: &C, line: &Line, ink: u32, w: f64, h: f64, top: f64, mini: bool, frame: Frame) {
+fn trace(c: &C, line: &Line, ink: u32, w: f64, h: f64, top: f64, mini: bool, frame: Frame) -> f64 {
     let x0 = frame.x(line[0].0, w);
     let y = |v: f64| h - 1.5 - (h - 3.) * (v / top.max(0.001)).clamp(0., 1.);
-    let path = || {
-        let mut prev = (x0, y(line[0].1));
-        c.move_to(prev.0, prev.1);
-        for &(stamp, v) in line.iter().skip(1) {
-            let point = (frame.x(stamp, w), y(v));
-            if frame.smooth && !mini {
-                let dx = (point.0 - prev.0) * 0.36;
-                c.curve_to(prev.0 + dx, prev.1, point.0 - dx, point.1, point.0, point.1);
-            } else {
-                c.line_to(point.0, point.1)
-            }
-            prev = point;
+    let smooth_curve = frame.smooth && !mini && w >= 280.;
+    let mut prev = (x0, y(line[0].1));
+    let mut min_y = prev.1;
+    c.move_to(prev.0, prev.1);
+    for &(stamp, v) in line.iter().skip(1) {
+        let point = (frame.x(stamp, w), y(v));
+        min_y = min_y.min(point.1);
+        if smooth_curve {
+            let dx = (point.0 - prev.0) * 0.36;
+            c.curve_to(prev.0 + dx, prev.1, point.0 - dx, point.1, point.0, point.1);
+        } else {
+            c.line_to(point.0, point.1)
         }
-        if prev.0 < w {
-            c.line_to(w, prev.1)
-        }
-    };
-    path();
+        prev = point;
+    }
+    if prev.0 < w {
+        c.line_to(w, prev.1)
+    }
+    let saved = c.copy_path().ok();
     c.line_to(w.max(frame.x(line.back().unwrap().0, w)), h);
 
     c.line_to(x0, h);
     c.close_path();
-    let [red, green, blue] = rgb(ink);
-    let g = LinearGradient::new(0., 0., 0., h);
-    g.add_color_stop_rgba(0., red, green, blue, 0.42);
-    g.add_color_stop_rgba(1., red, green, blue, 0.09);
-    let _ = c.set_source(&g);
+    color(c, ink, 100. / 255.);
     let _ = c.fill();
-    path();
-    color(c, ink, 1.);
-    c.set_line_join(gtk::cairo::LineJoin::Round);
-    c.set_line_width(if mini { 1.25 } else { 1.8 });
-    let _ = c.stroke();
+    if let Some(p) = saved {
+        c.append_path(&p);
+        color(c, ink, 1.);
+        c.set_line_join(gtk::cairo::LineJoin::Round);
+        c.set_line_width(if mini { 1.25 } else { 1.8 });
+        let _ = c.stroke();
+    }
+    // Bézier controls stay between endpoint heights. Allow for the stroke,
+    // antialiasing and bilinear sampling at the edge of the cached trace.
+    (min_y - 3.).floor().max(0.)
 }
 fn graph(
     c: &C,
@@ -222,22 +228,23 @@ fn graph(
     let _ = c.save();
     let r = if mini { 5. } else { 8. };
     rounded(c, 0.5, 0.5, w - 1., h - 1., r);
-    color(c, ink, if mini { 0.045 } else { 0.026 });
-    let _ = c.fill_preserve();
     c.clip();
     if !mini {
         c.set_line_width(1.);
-        color(c, ink, 0.115);
+        color(c, 0x8d8d96, 0.12);
         let nx = (w / 52.).round().max(3.) as usize;
         let ny = (h / 33.).round().max(2.) as usize;
         for i in 1..nx {
             let x = (i as f64 * w / nx as f64).floor() + 0.5;
-            stroke(c, &[(x, 0.), (x, h)])
+            c.move_to(x, 0.);
+            c.line_to(x, h);
         }
         for i in 1..ny {
             let y = (i as f64 * h / ny as f64).floor() + 0.5;
-            stroke(c, &[(0., y), (w, y)])
+            c.move_to(0., y);
+            c.line_to(w, y);
         }
+        let _ = c.stroke();
     }
     if !line.is_empty() {
         if !mini && frame.smooth {
@@ -257,19 +264,28 @@ fn graph(
                 let mut cache = cache.borrow_mut();
                 // A different tab or window size changes the cache keys.
                 cache.retain(|k, _| k.0 != plot || *k == key);
-                if cache.get(&key).is_none_or(|entry| entry.0 != signature) {
-                    let Ok(surface) = gtk::cairo::ImageSurface::create(
-                        gtk::cairo::Format::ARgb32,
-                        (w + pad + 2.) as i32,
-                        h as i32,
-                    ) else {
-                        return false;
+                let needs_redraw = cache.get(&key).is_none_or(|entry| entry.0 != signature);
+                if needs_redraw {
+                    let surface = if let Some((_, existing, _)) = cache.get(&key) {
+                        existing.clone()
+                    } else {
+                        let Ok(s) = gtk::cairo::ImageSurface::create(
+                            gtk::cairo::Format::ARgb32,
+                            (w + pad + 2.) as i32,
+                            h as i32,
+                        ) else {
+                            return false;
+                        };
+                        s
                     };
                     let Ok(ctx) = C::new(&surface) else {
                         return false;
                     };
+                    ctx.set_operator(gtk::cairo::Operator::Clear);
+                    let _ = ctx.paint();
+                    ctx.set_operator(gtk::cairo::Operator::Over);
                     ctx.translate(pad, 0.);
-                    trace(
+                    let min_y = trace(
                         &ctx,
                         line,
                         ink,
@@ -282,22 +298,22 @@ fn graph(
                             smooth: true,
                         },
                     );
-                    cache.insert(key, (signature, surface));
+                    cache.insert(key, (signature, surface, min_y));
                 }
-                if c.set_source_surface(&cache[&key].1, offset - pad, 0.)
-                    .is_err()
-                {
+                let (_, surface, min_y) = &cache[&key];
+                if c.set_source_surface(surface, offset - pad, 0.).is_err() {
                     return false;
                 }
                 c.source().set_filter(gtk::cairo::Filter::Bilinear);
-                let _ = c.paint();
+                c.rectangle(0., *min_y, w, h - min_y);
+                let _ = c.fill();
                 true
             });
             if !drawn {
-                trace(c, line, ink, w, h, top, mini, frame)
+                trace(c, line, ink, w, h, top, mini, frame);
             }
         } else {
-            trace(c, line, ink, w, h, top, mini, frame)
+            trace(c, line, ink, w, h, top, mini, frame);
         }
     }
     let _ = c.restore();
@@ -434,5 +450,44 @@ pub fn detail(c: &C, w: f64, h: f64, d: &Device, frame: Frame) {
             graph(c, &d.lines[i], ink, i, cw, ch, maximum(d, i), false, frame);
         }
         let _ = c.restore();
+    }
+}
+
+#[test]
+fn compare_cached_clipping() {
+    use gtk::cairo::{Format, ImageSurface};
+    for width in [185, 850] {
+        for amp in [0., 1., 20., 55., 100.] {
+            TRACES.with(|t| t.borrow_mut().clear());
+            let line: Line = (0..120)
+                .map(|i| (i as f64 * 0.5, ((i * 37) % 100) as f64 * amp / 100.))
+                .collect();
+            let paint = || {
+                let mut canvas = ImageSurface::create(Format::ARgb32, width, 150).unwrap();
+                {
+                    let ctx = C::new(&canvas).unwrap();
+                    graph(
+                        &ctx,
+                        &line,
+                        0x338AE8,
+                        0,
+                        width as f64,
+                        150.,
+                        100.,
+                        false,
+                        Frame {
+                            time: 59.23,
+                            smooth: true,
+                        },
+                    );
+                }
+                let bytes = canvas.data().unwrap().to_vec();
+                bytes
+            };
+            let clipped = paint();
+            TRACES.with(|cache| cache.borrow_mut().values_mut().next().unwrap().2 = 0.);
+            let full = paint();
+            assert!(clipped == full, "width {width}, amp {amp}");
+        }
     }
 }

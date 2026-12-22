@@ -27,18 +27,36 @@ fn counters(text: &str) -> Counters {
     out
 }
 #[derive(Default)]
-pub struct Tcp(Option<Counters>);
+pub struct Tcp {
+    prev: Option<Counters>,
+    at: Option<std::time::Instant>,
+    last: Option<HashMap<u32, f64>>,
+}
 impl Tcp {
     pub fn sample(&mut self, dt: f64) -> Option<HashMap<u32, f64>> {
+        let now = std::time::Instant::now();
+        if self
+            .at
+            .is_some_and(|t| now.duration_since(t).as_secs_f64() < 1.0)
+        {
+            return self.last.clone();
+        }
+        let elapsed = self
+            .at
+            .map(|t| now.duration_since(t).as_secs_f64())
+            .unwrap_or(dt);
+        self.at = Some(now);
         let next =
             crate::data::command(&["0.6", "/usr/bin/ss", "-OtinpeH", "state", "established"])
                 .map(|s| counters(&s));
-        self.update(next, dt)
+        let rates = self.update(next, elapsed);
+        self.last = rates.clone();
+        rates
     }
     fn update(&mut self, next: Option<Counters>, dt: f64) -> Option<HashMap<u32, f64>> {
-        let old = std::mem::replace(&mut self.0, next)?;
+        let old = std::mem::replace(&mut self.prev, next)?;
         let mut rates = HashMap::new();
-        for (&key, &n) in self.0.as_ref()? {
+        for (&key, &n) in self.prev.as_ref()? {
             if let Some(prev) = old.get(&key) {
                 *rates.entry(key.0).or_default() += n.saturating_sub(*prev) as f64 / dt.max(0.01);
             }

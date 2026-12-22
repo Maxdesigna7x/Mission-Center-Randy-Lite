@@ -1,8 +1,24 @@
 use super::{command, files, number};
 use libloading::Library;
-use serde_json::{json, Value};
+use std::cell::RefCell;
 use std::ffi::{c_char, c_void};
+
 type Device = *mut c_void;
+
+#[derive(Clone, Default)]
+pub struct GpuSample {
+    pub name: String,
+    pub usage: Option<f64>,
+    pub temperature: Option<f64>,
+    pub used_mib: Option<u64>,
+    pub total_mib: Option<u64>,
+    pub core: Option<f64>,
+    pub vram: Option<f64>,
+    pub max_vram: Option<f64>,
+    pub power: Option<f64>,
+    pub limit: Option<f64>,
+}
+
 #[repr(C)]
 #[derive(Default)]
 struct Mem {
@@ -19,13 +35,37 @@ struct Mem2 {
     free: u64,
     used: u64,
 }
+#[repr(C)]
+#[derive(Default, Clone, Copy)]
+struct Process {
+    pid: u32,
+    bytes: u64,
+    gpu_instance: u32,
+    compute_instance: u32,
+}
+// NVML reports one SM load per process and sample, in microseconds since epoch.
+#[repr(C)]
+#[derive(Default, Clone, Copy)]
+struct Load {
+    pid: u32,
+    stamp: u64,
+    sm: u32,
+    mem: u32,
+    enc: u32,
+    dec: u32,
+}
+
 type Handle = unsafe extern "C" fn(u32, *mut Device) -> i32;
 type Init = unsafe extern "C" fn() -> i32;
 type Name = unsafe extern "C" fn(Device, *mut c_char, u32) -> i32;
 type Temp = unsafe extern "C" fn(Device, u32, *mut u32) -> i32;
+type Power = unsafe extern "C" fn(Device, *mut u32) -> i32;
 type Util = unsafe extern "C" fn(Device, *mut [u32; 2]) -> i32;
 type Memory = unsafe extern "C" fn(Device, *mut Mem) -> i32;
 type Memory2 = unsafe extern "C" fn(Device, *mut Mem2) -> i32;
+type GetProcs = unsafe extern "C" fn(Device, *mut u32, *mut Process) -> i32;
+type QueryUtil = unsafe extern "C" fn(Device, *mut Load, *mut u32, u64) -> i32;
+
 pub struct Nvidia {
     _lib: Library,
     device: Device,
@@ -34,6 +74,15 @@ pub struct Nvidia {
     util: Util,
     mem: Memory,
     mem2: Option<Memory2>,
+    clock_info: Option<Temp>,
+    power_usage: Option<Power>,
+    gfx_procs: Option<GetProcs>,
+    comp_procs: Option<GetProcs>,
+    proc_util: Option<QueryUtil>,
+    max_vram: Option<f64>,
+    limit: Option<f64>,
+    proc_buf: RefCell<Vec<Process>>,
+    load_buf: RefCell<Vec<Load>>,
     shutdown: Init,
 }
 impl Drop for Nvidia {
@@ -59,6 +108,32 @@ impl Nvidia {
                 .get::<Memory2>(b"nvmlDeviceGetMemoryInfo_v2")
                 .ok()
                 .map(|s| *s);
+            let clock_info = lib.get::<Temp>(b"nvmlDeviceGetClockInfo").ok().map(|s| *s);
+            let max_clock_info = lib
+                .get::<Temp>(b"nvmlDeviceGetMaxClockInfo")
+                .ok()
+                .map(|s| *s);
+            let power_usage = lib
+                .get::<Power>(b"nvmlDeviceGetPowerUsage")
+                .ok()
+                .map(|s| *s);
+            let power_limit = lib
+                .get::<Power>(b"nvmlDeviceGetPowerManagementLimit")
+                .ok()
+                .map(|s| *s);
+            let gfx_procs = lib
+                .get::<GetProcs>(b"nvmlDeviceGetGraphicsRunningProcesses_v3")
+                .ok()
+                .map(|s| *s);
+            let comp_procs = lib
+                .get::<GetProcs>(b"nvmlDeviceGetComputeRunningProcesses_v3")
+                .ok()
+                .map(|s| *s);
+            let proc_util = lib
+                .get::<QueryUtil>(b"nvmlDeviceGetProcessUtilization")
+                .ok()
+                .map(|s| *s);
+
             let mut device = std::ptr::null_mut();
             if init() != 0 {
                 return None;
@@ -73,6 +148,14 @@ impl Nvidia {
             } else {
                 "NVIDIA GPU".into()
             };
+            let max_vram = max_clock_info.and_then(|f| {
+                let mut v = 0;
+                (f(device, 2, &mut v) == 0).then_some(v as f64)
+            });
+            let limit = power_limit.and_then(|f| {
+                let mut v = 0;
+                (f(device, &mut v) == 0).then_some(v as f64)
+            });
             Some(Self {
                 _lib: lib,
                 device,
@@ -81,11 +164,20 @@ impl Nvidia {
                 util,
                 mem,
                 mem2,
+                clock_info,
+                power_usage,
+                gfx_procs,
+                comp_procs,
+                proc_util,
+                max_vram,
+                limit,
+                proc_buf: RefCell::new(Vec::new()),
+                load_buf: RefCell::new(Vec::new()),
                 shutdown,
             })
         }
     }
-    fn sample(&self) -> Option<Value> {
+    fn sample(&self) -> Option<GpuSample> {
         let mut t = 0;
         let mut u = [0; 2];
         let mut m = Mem::default();
@@ -94,8 +186,8 @@ impl Nvidia {
             ..Default::default()
         };
         unsafe {
-            let temp = ((self.temp)(self.device, 0, &mut t) == 0).then_some(t);
-            let load = ((self.util)(self.device, &mut u) == 0).then_some(u[0]);
+            let temp = ((self.temp)(self.device, 0, &mut t) == 0).then_some(t as f64);
+            let load = ((self.util)(self.device, &mut u) == 0).then_some(u[0] as f64);
             let ram = if self.mem2.is_some_and(|f| f(self.device, &mut v) == 0) {
                 Some((v.used, v.total))
             } else if (self.mem)(self.device, &mut m) == 0 {
@@ -106,28 +198,31 @@ impl Nvidia {
             if temp.is_none() && load.is_none() && ram.is_none() {
                 return None;
             }
-            let clock = |key: &[u8], kind| {
-                let f = self._lib.get::<Temp>(key).ok()?;
-                let mut v = 0;
-                (f(self.device, kind, &mut v) == 0).then_some(v)
+            let clock = |kind| {
+                let f = self.clock_info?;
+                let mut val = 0;
+                (f(self.device, kind, &mut val) == 0).then_some(val as f64)
             };
-            let power = |key: &[u8]| {
-                let f = self
-                    ._lib
-                    .get::<unsafe extern "C" fn(Device, *mut u32) -> i32>(key)
-                    .ok()?;
-                let mut v = 0;
-                (f(self.device, &mut v) == 0).then_some(v)
-            };
-            Some(
-                json!({"core":clock(b"nvmlDeviceGetClockInfo",0),"vram":clock(b"nvmlDeviceGetClockInfo",2),
-                "max_core":clock(b"nvmlDeviceGetMaxClockInfo",0),"max_vram":clock(b"nvmlDeviceGetMaxClockInfo",2),
-                "power":power(b"nvmlDeviceGetPowerUsage"),"limit":power(b"nvmlDeviceGetPowerManagementLimit"),"name":self.name,"usage":load,"temperature":temp,"used_mib":ram.map(|x|x.0.div_ceil(1048576)),"total_mib":ram.map(|x|x.1.div_ceil(1048576))}),
-            )
+            let power = self.power_usage.and_then(|f| {
+                let mut val = 0;
+                (f(self.device, &mut val) == 0).then_some(val as f64)
+            });
+            Some(GpuSample {
+                name: self.name.clone(),
+                usage: load,
+                temperature: temp,
+                used_mib: ram.map(|x| x.0.div_ceil(1048576)),
+                total_mib: ram.map(|x| x.1.div_ceil(1048576)),
+                core: clock(0),
+                vram: clock(2),
+                max_vram: self.max_vram,
+                power,
+                limit: self.limit,
+            })
         }
     }
 }
-pub fn sample(gpu: &Option<Nvidia>) -> Value {
+pub fn sample(gpu: &Option<Nvidia>) -> GpuSample {
     if let Some(v) = gpu.as_ref().and_then(Nvidia::sample) {
         return v;
     }
@@ -147,7 +242,14 @@ pub fn sample(gpu: &Option<Nvidia>) -> Value {
                 .collect();
             if v.len() == 5 {
                 let n = |i: usize| v[i].parse::<f64>().ok();
-                return json!({"name":v[0],"usage":n(1),"used_mib":n(2),"total_mib":n(3),"temperature":n(4)});
+                return GpuSample {
+                    name: v[0].into(),
+                    usage: n(1),
+                    used_mib: n(2).map(|x| x as u64),
+                    total_mib: n(3).map(|x| x as u64),
+                    temperature: n(4),
+                    ..Default::default()
+                };
             }
         }
     }
@@ -156,35 +258,33 @@ pub fn sample(gpu: &Option<Nvidia>) -> Value {
             continue;
         }
         let temp = files(&format!("{}/hwmon/hwmon*/temp1_input", dev.display())).find_map(number);
-        let mib = |key: &str| number(dev.join(key)).map(|x| x as f64 / 1048576.);
-        return json!({"name":"AMD GPU","usage":number(dev.join("gpu_busy_percent")),"temperature":temp.map(|x|x as f64/1000.),"used_mib":mib("mem_info_vram_used"),"total_mib":mib("mem_info_vram_total")});
+        let mib = |key: &str| number(dev.join(key)).map(|x| x / 1048576);
+        return GpuSample {
+            name: "AMD GPU".into(),
+            usage: number(dev.join("gpu_busy_percent")).map(|x| x as f64),
+            temperature: temp.map(|x| x as f64 / 1000.),
+            used_mib: mib("mem_info_vram_used"),
+            total_mib: mib("mem_info_vram_total"),
+            ..Default::default()
+        };
     }
-    json!({"name":"GPU","usage":null,"temperature":null,"used_mib":null,"total_mib":null})
+    GpuSample {
+        name: "GPU".into(),
+        ..Default::default()
+    }
 }
 
 impl Nvidia {
     pub fn processes(&self) -> std::collections::HashMap<u32, u64> {
-        #[repr(C)]
-        #[derive(Default, Clone, Copy)]
-        struct Process {
-            pid: u32,
-            bytes: u64,
-            gpu_instance: u32,
-            compute_instance: u32,
-        }
-        type Get = unsafe extern "C" fn(Device, *mut u32, *mut Process) -> i32;
         let mut result = std::collections::HashMap::<u32, u64>::new();
-        for key in [
-            "nvmlDeviceGetGraphicsRunningProcesses_v3",
-            "nvmlDeviceGetComputeRunningProcesses_v3",
-        ] {
-            let mut entries = vec![Process::default(); 512];
+        let mut entries = self.proc_buf.borrow_mut();
+        if entries.len() < 512 {
+            entries.resize(512, Process::default());
+        }
+        for get in [self.gfx_procs, self.comp_procs].into_iter().flatten() {
             let mut count = entries.len() as u32;
             // NVML v3 returns nvmlProcessInfo_t. A PID may have both contexts.
             unsafe {
-                let Ok(get) = self._lib.get::<Get>(key.as_bytes()) else {
-                    continue;
-                };
                 if get(self.device, &mut count, entries.as_mut_ptr()) != 0 {
                     continue;
                 }
@@ -200,36 +300,20 @@ impl Nvidia {
         }
         result
     }
-}
 
-// NVML reports one SM load per process and sample, in microseconds since epoch.
-#[repr(C)]
-#[derive(Default, Clone, Copy)]
-struct Load {
-    pid: u32,
-    stamp: u64,
-    sm: u32,
-    mem: u32,
-    enc: u32,
-    dec: u32,
-}
-impl Nvidia {
     pub fn load_by_pid(&self, elapsed: f64) -> Option<std::collections::HashMap<u32, f64>> {
-        type Query = unsafe extern "C" fn(Device, *mut Load, *mut u32, u64) -> i32;
+        let query = self.proc_util?;
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .ok()?
             .as_micros() as u64;
         let since = now.saturating_sub((elapsed.clamp(1.1, 2.) * 1e6) as u64);
-        let mut buf = vec![Load::default(); 1024];
+        let mut buf = self.load_buf.borrow_mut();
+        if buf.len() < 1024 {
+            buf.resize(1024, Load::default());
+        }
         let mut n = buf.len() as u32;
-        let status = unsafe {
-            let query = self
-                ._lib
-                .get::<Query>(b"nvmlDeviceGetProcessUtilization")
-                .ok()?;
-            query(self.device, buf.as_mut_ptr(), &mut n, since)
-        };
+        let status = unsafe { query(self.device, buf.as_mut_ptr(), &mut n, since) };
         if status == 6 {
             return Some(Default::default());
         }
@@ -238,7 +322,7 @@ impl Nvidia {
         }
         let mut map = std::collections::HashMap::<u32, (u64, u32)>::new();
         for x in buf
-            .into_iter()
+            .iter()
             .take(n as usize)
             .filter(|x| x.sm <= 100 && x.stamp > since)
         {

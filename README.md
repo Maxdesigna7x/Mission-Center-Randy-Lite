@@ -23,7 +23,7 @@ El instalador compila la aplicación y la instala para tu usuario en `~/.local/b
 
 ## Alcance
 
-Usa /proc y /sys. La GPU se consulta con NVML, con alternativas para nvidia-smi y AMD. Los sensores sin acceso pueden mostrarse con un guion. Se detectan dispositivos al arrancar. Si Resource Sidebar está activa y su historial es reciente, se cargan hasta 60 muestras de CPU, memoria y GPU. El resto de las gráficas se llena mientras la ventana está abierta. El menú ⋮ permite elegir 0,25, 0,5, 1, 2 o 5 segundos y activar o desactivar el suavizado. Se guardan ambos ajustes. Por defecto se actualiza cada medio segundo con suavizado. Las gráficas conservan una ventana de 60 segundos. Para desplazar la curva entre mediciones se muestra con un intervalo de retraso. Las cifras muestran la última lectura. La temperatura SMART disponible en UDisks se consulta cada 30 segundos.
+Usa /proc y /sys. La GPU se consulta con NVML, con alternativas para nvidia-smi y AMD. Los sensores sin acceso pueden mostrarse con un guion. Se detectan dispositivos al arrancar. Si Resource Sidebar está activa y su historial es reciente, se cargan hasta 60 muestras de CPU, memoria y GPU. El resto de las gráficas se llena mientras la ventana está abierta. El menú ⋮ permite elegir 0,25, 0,5, 1, 2 o 5 segundos y activar o desactivar el suavizado. Se guardan ambos ajustes. Por defecto se actualiza cada medio segundo con suavizado. Las gráficas conservan una ventana de 60 segundos. Para desplazar la curva entre mediciones se muestra con un intervalo de retraso. Las cifras muestran la última lectura. Las temperaturas de disco se leen cada 4 segundos. Cuando falta una lectura de hwmon, se consulta SMART mediante UDisks como máximo cada 30 segundos.
 
 La memoria usa datos de udev. El Wi-Fi consulta nmcli sin escanear y la dirección se obtiene con ip. La telemetría ampliada de GPU y la VRAM por PID requieren NVML compatible.
 
@@ -33,7 +33,7 @@ La fila Total está fija debajo de los encabezados. Suma los valores disponibles
 
 Los programas se agrupan según el lanzador de la sesión GNOME. Los procesos sin un grupo reconocido aparecen por separado. Las ventanas web instaladas se identifican por los eventos de apertura y cierre en el archivo Apps_ activo de Chrome. El consumo permanece en el navegador para evitar duplicados.
 
-La memoria de cada proceso se mide con PSS, actualizada por turnos en cuatro ciclos. Si Linux no permite consultar PSS se usa RSS. La columna de red necesita ss de iproute2 y compara contadores de conexiones TCP establecidas que sigan abiertas entre muestras. Puede incluir conexiones locales y omitir las muy breves. Las columnas GPU y VRAM por PID requieren compatibilidad con NVML. Los porcentajes de actividad de la GPU pueden solaparse. Un guion indica que no hay lectura.
+La memoria de cada proceso se mide con PSS. Tras la lectura inicial se revisa por turnos cada ocho ciclos si el RSS cambió al menos 64 páginas desde la última lectura. Se vuelve a medir cada 64 ciclos aunque el RSS no cambie, porque puede variar la memoria compartida. Si Linux no permite consultar PSS se usa RSS. La columna de red consulta ss de iproute2 como máximo una vez por segundo y compara contadores de conexiones TCP establecidas que sigan abiertas entre muestras. Puede incluir conexiones locales y omitir las muy breves. Las columnas GPU y VRAM por PID requieren compatibilidad con NVML. Los porcentajes de actividad de la GPU pueden solaparse. Un guion indica que no hay lectura.
 
 El clic normal selecciona una fila. Solo la flecha a la izquierda despliega los procesos de una aplicación. El clic derecho abre las opciones para terminar, forzar el cierre, enviar señales o ver propiedades. Las acciones sobre procesos requieren confirmación.
 
@@ -48,12 +48,16 @@ La ventana se abre a 1200 × 900 píxeles lógicos si la pantalla lo permite.
 ## Pruebas
 
 ```sh
+cargo build --release --locked
 cargo test --release --locked
-./mission-center-randy-lite --check
-./mission-center-randy-lite --bench
+./target/release/mission-center-randy-lite --check
+./target/release/mission-center-randy-lite --bench
+cargo test --release --locked run_all_benchmarks -- --ignored --nocapture
 ```
 
 El modo --check requiere una sesión gráfica y servicios de systemd. Prueba las pestañas, búsquedas, selección de dispositivos y pausa. El modo --bench imprime el tiempo entre la entrada en main y la señal after-paint del primer cuadro. La detección detallada de la GPU comienza después de ese cuadro.
+
+La prueba run_all_benchmarks mide el muestreo, los procesos y el dibujo. Las ocho iteraciones consecutivas de procesos reutilizan la última consulta TCP si ha transcurrido menos de un segundo. El promedio de actualización normal excluye el primer ciclo de red y temperatura de disco.
 
 La comparación incluida usa siete rondas alternadas en la misma pantalla virtual de Mutter y Wayland. Los tiempos dependen de la carga del sistema. El archivo comparacion.csv tiene una fila por ronda, en milisegundos.
 

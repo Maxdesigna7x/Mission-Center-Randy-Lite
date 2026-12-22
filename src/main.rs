@@ -17,14 +17,43 @@ use gtk::{
 use std::{
     cell::{Cell, RefCell},
     rc::Rc,
-    sync::mpsc,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        mpsc, Arc,
+    },
     time::{Duration, Instant},
 };
+thread_local! {
+    static DRAIN: RefCell<Option<Box<dyn Fn()>>> = const { RefCell::new(None) };
+}
+fn notify_ui(pending: &Arc<AtomicBool>) {
+    if !pending.swap(true, Ordering::AcqRel) {
+        let flag = pending.clone();
+        glib::idle_add_once(move || {
+            flag.store(false, Ordering::Release);
+            DRAIN.with(|d| {
+                if let Some(f) = d.borrow().as_ref() {
+                    f();
+                }
+            });
+        });
+    }
+}
 fn label(s: &str, class: &str) -> Label {
     let l = Label::new(Some(s));
     l.set_xalign(0.);
     l.add_css_class(class);
     l
+}
+fn set_text(l: &Label, s: &str) {
+    if l.text().as_str() != s {
+        l.set_text(s);
+    }
+}
+fn set_tooltip(w: &impl IsA<gtk::Widget>, s: Option<&str>) {
+    if w.tooltip_text().as_deref() != s {
+        w.set_tooltip_text(s);
+    }
 }
 fn cut(l: &Label) {
     l.set_ellipsize(gtk::pango::EllipsizeMode::End);
@@ -81,6 +110,7 @@ struct Panel {
     model: Label,
     extra: Label,
     signal: DrawingArea,
+    signal_state: Rc<Cell<(u32, u32)>>,
     list: Flex,
     edit: Button,
     order: RefCell<Vec<usize>>,
@@ -114,7 +144,7 @@ impl Panel {
         let root = Flex::new(Horizontal, 0);
         let side = Flex::new(Vertical, 0);
         side.add_css_class("side");
-        side.set_width_request(345);
+        side.set_width_request(300);
         side.set_hexpand(false);
         let head = label("Dispositivos", "sidehead");
         let sidebar_bar = Flex::new(Horizontal, 2);
@@ -179,6 +209,17 @@ impl Panel {
             .visible(false)
             .valign(gtk::Align::Center)
             .build();
+        let signal_state = Rc::new(Cell::new((0u32, data::NET)));
+        let sig_st = signal_state.clone();
+        signal.set_draw_func(move |_, c, _, _| {
+            let (strength, ink) = sig_st.get();
+            for j in 0..4 {
+                draw::color(c, ink, if strength > j * 25 { 1. } else { 0.25 });
+                c.set_line_width(3.);
+                c.arc(10.5, 18., 1. + j as f64 * 4.5, -2.33, -0.81);
+                let _ = c.stroke();
+            }
+        });
         for i in 0..8 {
             let group = Flex::new(Vertical, 3);
             let k = label("", "muted");
@@ -203,7 +244,7 @@ impl Panel {
             container.add_css_class("device");
             btn.add_css_class("device-body");
             btn.set_hexpand(true);
-            let row = Flex::new(Horizontal, 11);
+            let row = Flex::new(Horizontal, 5);
             let grip = icon("grip", 16);
             grip.set_visible(false);
             grip.set_cursor_from_name(Some("grab"));
@@ -285,6 +326,7 @@ impl Panel {
             settings: Cell::new(settings),
             extra,
             signal,
+            signal_state,
             list,
             edit: edit.clone(),
             order: RefCell::new(order),
@@ -494,52 +536,50 @@ impl Panel {
             let online = d.color == data::NET && d.value != "Sin conexión";
 
             if online {
-                r.subtitle.set_text(&format!("↑  {}", field("Subida")));
-                r.value.set_text(&format!("↓  {}", field("Descarga")));
+                set_text(&r.subtitle, &format!("↑  {}", field("Subida")));
+                set_text(&r.value, &format!("↓  {}", field("Descarga")));
             } else {
-                r.subtitle.set_text(if d.color == data::NET {
-                    "Interfaz inactiva"
-                } else {
-                    &d.sub
-                });
+                set_text(
+                    &r.subtitle,
+                    if d.color == data::NET {
+                        "Interfaz inactiva"
+                    } else {
+                        &d.sub
+                    },
+                );
                 let t = field("Temperatura");
-                let value = if t != "—" {
-                    format!("{}  ({t})", d.value)
+                if t != "—" {
+                    set_text(&r.value, &format!("{}  ({t})", d.value));
                 } else {
-                    d.value.clone()
-                };
-                r.value.set_text(&value)
+                    set_text(&r.value, &d.value);
+                }
             }
-            r.btn
-                .set_tooltip_text(Some(&format!("{}  ·  {}", d.title, d.model)));
+            let tip = format!("{}  ·  {}", d.title, d.model);
+            set_tooltip(&r.btn, Some(&tip));
             r.area.queue_draw();
         }
         let d = &devs[idx];
-        self.title.set_text(&d.title);
-        self.model.set_text(&d.model);
-        self.model.set_tooltip_text(Some(&d.model));
+        set_text(&self.title, &d.title);
+        set_text(&self.model, &d.model);
+        set_tooltip(&self.model, Some(&d.model));
         self.extra.set_visible(!d.extra.is_empty());
-        self.extra.set_text(&d.extra);
-        self.signal.set_visible(d.title == "Wi-Fi");
-        if d.title == "Wi-Fi" {
-            let strength = d.net_strength();
-            let ink = d.ink;
-            self.signal.set_draw_func(move |_, c, _, _| {
-                for j in 0..4 {
-                    draw::color(c, ink, if strength > j * 25 { 1. } else { 0.25 });
-                    c.set_line_width(3.);
-                    c.arc(10.5, 18., 1. + j as f64 * 4.5, -2.33, -0.81);
-                    let _ = c.stroke();
-                }
-            });
+        set_text(&self.extra, &d.extra);
+        let is_wifi = d.title == "Wi-Fi";
+        self.signal.set_visible(is_wifi);
+        if is_wifi {
+            let next = (d.net_strength(), d.ink);
+            if self.signal_state.replace(next) != next {
+                self.signal.queue_draw();
+            }
         }
 
-        self.value.set_text(&d.value);
+        set_text(&self.value, &d.value);
         for (i, (k, v)) in self.stats.iter().enumerate() {
             let data = d.fields.get(i);
-            k.set_text(data.map(|p| p.0).unwrap_or(""));
-            v.set_text(data.map(|p| p.1.as_str()).unwrap_or(""));
-            v.set_tooltip_text(data.map(|p| p.1.as_str()));
+            set_text(k, data.map(|p| p.0).unwrap_or(""));
+            let val = data.map(|p| p.1.as_str()).unwrap_or("");
+            set_text(v, val);
+            set_tooltip(v, data.map(|p| p.1.as_str()));
         }
         self.graph.queue_draw();
     }
@@ -551,6 +591,7 @@ enum Update {
 fn worker(
     mut monitor: Monitor,
     tx: mpsc::Sender<Update>,
+    wake: Arc<AtomicBool>,
     rx: mpsc::Receiver<(usize, u64)>,
     mut ms: u64,
 ) {
@@ -561,7 +602,12 @@ fn worker(
     let mut next = Instant::now();
 
     loop {
-        match rx.recv_timeout(next.saturating_duration_since(Instant::now())) {
+        let command = if page == 3 {
+            rx.recv().map_err(|_| mpsc::RecvTimeoutError::Disconnected)
+        } else {
+            rx.recv_timeout(next.saturating_duration_since(Instant::now()))
+        };
+        match command {
             Ok((p, interval)) => {
                 if ms != interval || page == 3 {
                     ms = interval;
@@ -573,7 +619,6 @@ fn worker(
             Err(_) => (),
         };
         if page == 3 {
-            next = Instant::now() + Duration::from_millis(ms);
             continue;
         }
         if Instant::now() >= next || count == 0 {
@@ -589,6 +634,7 @@ fn worker(
             if tx.send(Update::Dev(monitor.devices.clone())).is_err() {
                 break;
             }
+            notify_ui(&wake);
             count += 1;
         }
         if page == 1 {
@@ -598,11 +644,13 @@ fn worker(
             {
                 break;
             }
+            notify_ui(&wake);
         }
         if page == 2 {
             if tx.send(Update::List(2, lists::services())).is_err() {
                 break;
             }
+            notify_ui(&wake);
         }
     }
 }
@@ -615,9 +663,47 @@ struct UI {
     paused: Cell<bool>,
     pause: Button,
     tx: mpsc::Sender<(usize, u64)>,
+    tick: RefCell<Option<gtk::TickCallbackId>>,
 }
 impl UI {
-    fn apply(&self, opt: Settings) {
+    fn sync_tick(self: &Rc<Self>) {
+        let want = self.mode.get() == 0 && !self.paused.get() && self.panel.settings.get().smooth;
+        if want {
+            if self.tick.borrow().is_some() {
+                return;
+            }
+            let weak = Rc::downgrade(self);
+            let last = Cell::new(0.);
+            let mini = Cell::new(0.);
+            let id = self.panel.graph.add_tick_callback(move |graph, _| {
+                let Some(u) = weak.upgrade() else {
+                    return glib::ControlFlow::Break;
+                };
+                let now = data::clock();
+                if now - last.get() >= 0.058 {
+                    last.set(now);
+                    let prev = u.panel.frame.get().time;
+                    u.panel.advance();
+                    if prev != u.panel.frame.get().time {
+                        graph.queue_draw();
+                        if now - mini.get() >= 0.19 {
+                            mini.set(now);
+                            for r in &u.panel.rows {
+                                if r.container.is_visible() {
+                                    r.area.queue_draw()
+                                }
+                            }
+                        }
+                    }
+                }
+                glib::ControlFlow::Continue
+            });
+            *self.tick.borrow_mut() = Some(id);
+        } else if let Some(id) = self.tick.borrow_mut().take() {
+            id.remove();
+        }
+    }
+    fn apply(self: &Rc<Self>, opt: Settings) {
         let old = self.panel.settings.replace(opt);
         opt.save();
         if old.ms != opt.ms {
@@ -631,13 +717,14 @@ impl UI {
             ));
         }
         self.panel.set_status(self.paused.get());
+        self.sync_tick();
         if !self.paused.get() {
             self.panel.advance();
             self.panel.render()
         }
     }
 
-    fn select(&self, i: usize) {
+    fn select(self: &Rc<Self>, i: usize) {
         if self.mode.get() == i {
             return;
         }
@@ -665,13 +752,15 @@ impl UI {
         if self.paused.get() {
             self.toggle()
         } else {
+            self.sync_tick();
             let _ = self.tx.send((i, self.panel.settings.get().ms));
         }
     }
-    fn toggle(&self) {
+    fn toggle(self: &Rc<Self>) {
         let v = !self.paused.get();
         self.paused.set(v);
         self.panel.set_status(v);
+        self.sync_tick();
         self.pause
             .set_child(Some(&icon(if v { "play" } else { "pause" }, 16)));
         self.pause.set_tooltip_text(Some(if v {
@@ -830,38 +919,10 @@ fn main() {
         paused: Cell::new(false),
         pause,
         tx,
+        tick: RefCell::new(None),
     });
     options::menu(&ui, &menu);
-    let weak = Rc::downgrade(&ui);
-    let last = Cell::new(0.);
-    let mini = Cell::new(0.);
-    ui.panel.graph.add_tick_callback(move |graph, _| {
-        let Some(u) = weak.upgrade() else {
-            return glib::ControlFlow::Break;
-        };
-        let now = data::clock();
-        if !u.paused.get()
-            && u.mode.get() == 0
-            && u.panel.settings.get().smooth
-            && now - last.get() >= 0.058
-        {
-            last.set(now);
-            let prev = u.panel.frame.get().time;
-            u.panel.advance();
-            if prev != u.panel.frame.get().time {
-                graph.queue_draw();
-                if now - mini.get() >= 0.19 {
-                    mini.set(now);
-                    for r in &u.panel.rows {
-                        if r.container.is_visible() {
-                            r.area.queue_draw()
-                        }
-                    }
-                }
-            }
-        }
-        glib::ControlFlow::Continue
-    });
+    ui.sync_tick();
     ui.tabs[0].add_css_class("selected");
     for (i, b) in ui.tabs.iter().enumerate() {
         let weak = Rc::downgrade(&ui);
@@ -971,45 +1032,46 @@ fn main() {
     win.add_controller(keys);
     let lp = main.clone();
     win.connect_close_request(move |_| {
+        DRAIN.with(|d| *d.borrow_mut() = None);
         lp.quit();
         glib::Propagation::Proceed
     });
     let weak = Rc::downgrade(&ui);
-    glib::timeout_add_local(Duration::from_millis(32), move || {
-        let Some(u) = weak.upgrade() else {
-            return glib::ControlFlow::Break;
-        };
-        while let Ok(msg) = recv.try_recv() {
-            if u.paused.get() {
-                continue;
-            }
-            match msg {
-                Update::Dev(mut d) => {
-                    for (new, old) in d.iter_mut().zip(u.panel.devices.borrow().iter()) {
-                        if new.id == old.id {
-                            new.ink = old.ink
+    DRAIN.with(|d| {
+        *d.borrow_mut() = Some(Box::new(move || {
+            let Some(u) = weak.upgrade() else { return };
+            while let Ok(msg) = recv.try_recv() {
+                if u.paused.get() {
+                    continue;
+                }
+                match msg {
+                    Update::Dev(mut d) => {
+                        for (new, old) in d.iter_mut().zip(u.panel.devices.borrow().iter()) {
+                            if new.id == old.id {
+                                new.ink = old.ink
+                            }
+                        }
+                        if check {
+                            println!("Muestra {:.3}", d[0].stamp)
+                        }
+                        u.panel.devices.replace(d);
+                        u.panel.advance();
+                        if u.mode.get() == 0 {
+                            u.panel.render()
                         }
                     }
-                    if check {
-                        println!("Muestra {:.3}", d[0].stamp)
-                    }
-                    u.panel.devices.replace(d);
-                    u.panel.advance();
-                    if u.mode.get() == 0 {
-                        u.panel.render()
-                    }
-                }
-                Update::List(i, rows) => {
-                    if let Some(tab) = &u.tables.borrow()[i - 1] {
-                        tab.fill(rows)
+                    Update::List(i, rows) => {
+                        if let Some(tab) = &u.tables.borrow()[i - 1] {
+                            tab.fill(rows)
+                        }
                     }
                 }
             }
-        }
-        glib::ControlFlow::Continue
+        }));
     });
+    let wake = Arc::new(AtomicBool::new(false));
     let weak = Rc::downgrade(&ui);
-    let pending = Rc::new(RefCell::new(Some((monitor, send, rx))));
+    let pending = Rc::new(RefCell::new(Some((monitor, send, wake, rx))));
     win.connect_realize(move |w| {
         let pending = pending.clone();
         let x = w.downgrade();
@@ -1019,9 +1081,9 @@ fn main() {
             if !first.replace(false) {
                 return;
             }
-            if let Some((monitor, send, rx)) = pending.take() {
+            if let Some((monitor, send, wake, rx)) = pending.take() {
                 glib::idle_add_local_once(move || {
-                    std::thread::spawn(move || worker(monitor, send, rx, settings.ms));
+                    std::thread::spawn(move || worker(monitor, send, wake, rx, settings.ms));
                 });
             }
             if bench || check {
@@ -1123,8 +1185,10 @@ fn main() {
             }
             u.pause.emit_clicked();
             assert!(u.paused.get());
+            assert!(u.tick.borrow().is_none());
             u.pause.emit_clicked();
             assert!(!u.paused.get());
+            assert_eq!(u.tick.borrow().is_some(), u.panel.settings.get().smooth);
             for t in u.tables.borrow().iter().flatten() {
                 t.verify_total();
                 t.entry.set_text("system");
@@ -1150,4 +1214,215 @@ fn main() {
     trace("mapped");
     main.run();
     trace("closed");
+}
+
+#[cfg(test)]
+mod perf_bench {
+    use super::*;
+    use std::time::Instant;
+
+    fn fmt_us(d: Duration) -> String {
+        let us = d.as_secs_f64() * 1e6;
+        if us >= 1000.0 {
+            format!("{:.2} ms", us / 1000.0)
+        } else {
+            format!("{:.1} µs", us)
+        }
+    }
+
+    #[test]
+    #[ignore]
+    fn run_all_benchmarks() {
+        println!("\n================ MICRO-BENCHMARKS ================\n");
+
+        let t0 = Instant::now();
+        let mut mon = Monitor::new();
+        println!(
+            "Monitor::new()                     : {} ({} devices)",
+            fmt_us(t0.elapsed()),
+            mon.devices.len()
+        );
+
+        let t0 = Instant::now();
+        let gpu = gpu::Nvidia::open();
+        println!(
+            "gpu::Nvidia::open()                : {} (present={})",
+            fmt_us(t0.elapsed()),
+            gpu.is_some()
+        );
+
+        let t0 = Instant::now();
+        let mut g = data::gpu_sample(&gpu);
+        let first_gpu = t0.elapsed();
+        let mut gpu_times = Vec::new();
+        for _ in 0..20 {
+            let t = Instant::now();
+            g = data::gpu_sample(&gpu);
+            gpu_times.push(t.elapsed());
+        }
+        let gpu_avg = gpu_times.iter().sum::<Duration>() / gpu_times.len() as u32;
+        println!(
+            "gpu::sample() first / avg(20)      : {} / {}",
+            fmt_us(first_gpu),
+            fmt_us(gpu_avg)
+        );
+
+        if let Some(ref nv) = gpu {
+            let mut p_times = Vec::new();
+            let mut l_times = Vec::new();
+            for _ in 0..20 {
+                let t = Instant::now();
+                let _ = nv.processes();
+                p_times.push(t.elapsed());
+                let t = Instant::now();
+                let _ = nv.load_by_pid(0.5);
+                l_times.push(t.elapsed());
+            }
+            println!(
+                "nv.processes() avg(20)             : {}",
+                fmt_us(p_times.iter().sum::<Duration>() / p_times.len() as u32)
+            );
+            println!(
+                "nv.load_by_pid() avg(20)           : {}",
+                fmt_us(l_times.iter().sum::<Duration>() / l_times.len() as u32)
+            );
+        }
+
+        let t0 = Instant::now();
+        mon.update(Some(&g), false);
+        println!(
+            "Monitor::update (net+diskT tick)   : {}",
+            fmt_us(t0.elapsed())
+        );
+
+        let mut upd_times = Vec::new();
+        for _ in 0..20 {
+            let t = Instant::now();
+            mon.update(Some(&g), false);
+            upd_times.push(t.elapsed());
+        }
+        let upd_avg = upd_times.iter().sum::<Duration>() / upd_times.len() as u32;
+        let upd_min = *upd_times.iter().min().unwrap();
+        let upd_max = *upd_times.iter().max().unwrap();
+        println!(
+            "Monitor::update (normal) avg/min/mx: {} / {} / {}",
+            fmt_us(upd_avg),
+            fmt_us(upd_min),
+            fmt_us(upd_max)
+        );
+
+        let mut tracker = lists::Tracker::default();
+        let t0 = Instant::now();
+        let rows1 = tracker.processes(gpu.as_ref());
+        println!(
+            "Tracker::processes (cold, {} rows): {}",
+            rows1.len(),
+            fmt_us(t0.elapsed())
+        );
+
+        let mut proc_times = Vec::new();
+        for _ in 0..8 {
+            let t = Instant::now();
+            let _ = tracker.processes(gpu.as_ref());
+            proc_times.push(t.elapsed());
+        }
+        let proc_avg = proc_times.iter().sum::<Duration>() / proc_times.len() as u32;
+        println!("Tracker::processes (warm, avg 8)   : {}", fmt_us(proc_avg));
+
+        let mut cpu_dev = mon.devices[0].clone();
+        let base_t = cpu_dev.stamp;
+        for k in 0..120 {
+            let st = base_t + k as f64 * 0.5;
+            cpu_dev.stamp = st;
+            for l in &mut cpu_dev.lines {
+                if l.len() >= 120 {
+                    l.pop_front();
+                }
+                l.push_back((st, ((k * 7) % 100) as f64));
+            }
+        }
+        let surf = gtk::cairo::ImageSurface::create(gtk::cairo::Format::ARgb32, 850, 620).unwrap();
+        let ctx = gtk::cairo::Context::new(&surf).unwrap();
+
+        let f_smooth = draw::Frame {
+            time: cpu_dev.stamp - 0.5,
+            smooth: true,
+        };
+        let t0 = Instant::now();
+        draw::detail(&ctx, 850., 620., &cpu_dev, f_smooth);
+        println!(
+            "draw::detail CPU smooth (cold)     : {}",
+            fmt_us(t0.elapsed())
+        );
+
+        // Simulate new sample arriving (reusing surface!)
+        let mut new_sample_times = Vec::new();
+        for k in 1..=10 {
+            let st = cpu_dev.stamp + 0.5;
+            cpu_dev.stamp = st;
+            for l in &mut cpu_dev.lines {
+                l.pop_front();
+                l.push_back((st, ((k * 13) % 100) as f64));
+            }
+            let f = draw::Frame {
+                time: st - 0.5,
+                smooth: true,
+            };
+            let t = Instant::now();
+            draw::detail(&ctx, 850., 620., &cpu_dev, f);
+            new_sample_times.push(t.elapsed());
+        }
+        println!(
+            "draw::detail CPU smooth (new, 10)  : {}",
+            fmt_us(new_sample_times.iter().sum::<Duration>() / new_sample_times.len() as u32)
+        );
+
+        let mut warm_times = Vec::new();
+        for k in 1..=20 {
+            let f = draw::Frame {
+                time: cpu_dev.stamp - 0.5 + k as f64 * 0.02,
+                smooth: true,
+            };
+            let t = Instant::now();
+            draw::detail(&ctx, 850., 620., &cpu_dev, f);
+            warm_times.push(t.elapsed());
+        }
+        println!(
+            "draw::detail CPU smooth (warm,20)  : {}",
+            fmt_us(warm_times.iter().sum::<Duration>() / warm_times.len() as u32)
+        );
+
+        let f_raw = draw::Frame {
+            time: cpu_dev.stamp,
+            smooth: false,
+        };
+        let mut raw_times = Vec::new();
+        for _ in 0..20 {
+            let t = Instant::now();
+            draw::detail(&ctx, 850., 620., &cpu_dev, f_raw);
+            raw_times.push(t.elapsed());
+        }
+        println!(
+            "draw::detail CPU raw (avg 20)      : {}",
+            fmt_us(raw_times.iter().sum::<Duration>() / raw_times.len() as u32)
+        );
+
+        let mini_surf =
+            gtk::cairo::ImageSurface::create(gtk::cairo::Format::ARgb32, 80, 58).unwrap();
+        let mini_ctx = gtk::cairo::Context::new(&mini_surf).unwrap();
+        let mut mini_times = Vec::new();
+        for _ in 0..20 {
+            let t = Instant::now();
+            for d in &mon.devices {
+                draw::mini(&mini_ctx, 80, 58, d, f_smooth);
+            }
+            mini_times.push(t.elapsed());
+        }
+        println!(
+            "draw::mini x{} devices (avg 20)     : {}",
+            mon.devices.len(),
+            fmt_us(mini_times.iter().sum::<Duration>() / mini_times.len() as u32)
+        );
+        println!("\n==========================================================\n");
+    }
 }

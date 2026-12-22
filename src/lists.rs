@@ -29,8 +29,49 @@ pub struct Tracker {
     apps: HashMap<String, Option<(String, String)>>,
     at: Option<Instant>,
     tcp: crate::tcp::Tcp,
-    pss: HashMap<(u32, u64), f64>,
+    pss: HashMap<(u32, u64), (f64, u64)>,
+    cgroups: HashMap<(u32, u64), Option<(String, u32, bool)>>,
     cycle: u32,
+}
+// Keep RSS from the last rollup so small changes accumulate. Shared pages
+// can change PSS even at constant RSS, so also refresh every 64 cycles.
+fn reusable_pss(cached: Option<(f64, u64)>, rss: u64, pid: u32, cycle: u32) -> Option<(f64, u64)> {
+    cached.filter(|&(_, old)| {
+        rss != 0
+            && old != 0
+            && pid % 64 != cycle % 64
+            && (pid % 8 != cycle % 8 || rss.abs_diff(old) < 64)
+    })
+}
+
+#[test]
+fn pss_accumulates_and_expires() {
+    let first = Some((1.0, 256));
+    let next = reusable_pss(first, 296, 1, 9);
+    assert_eq!(next, first);
+    assert_eq!(reusable_pss(next, 330, 1, 17), None);
+    assert_eq!(reusable_pss(first, 256, 1, 65), None);
+    assert_eq!(reusable_pss(first, 0, 1, 2), None);
+    assert_eq!(reusable_pss(Some((0., 0)), 10, 1, 2), None);
+}
+
+fn sys_constants() -> (f64, f64, f64) {
+    static CONSTS: std::sync::OnceLock<(f64, f64, f64)> = std::sync::OnceLock::new();
+    *CONSTS.get_or_init(|| {
+        let hz = unsafe { libc::sysconf(libc::_SC_CLK_TCK) } as f64;
+        let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as f64;
+        let cores = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1) as f64;
+        (hz, page, cores)
+    })
+}
+fn read_into(p: impl AsRef<std::path::Path>, buf: &mut String) -> bool {
+    use std::io::Read;
+    buf.clear();
+    std::fs::File::open(p)
+        .and_then(|mut f| f.read_to_string(buf))
+        .is_ok()
 }
 fn parse(s: &str) -> Option<(String, u64, u64, u64, u64)> {
     let (name, rest) = s.rsplit_once(") ")?;
@@ -45,6 +86,7 @@ impl Tracker {
             self.old.clear();
             self.tcp = Default::default();
             self.pss.clear();
+            self.cgroups.clear();
         }
         let vram = gpu.map(|g| g.processes()).unwrap_or_default();
         let mut scopes = HashMap::new();
@@ -56,69 +98,79 @@ impl Tracker {
             .unwrap_or(1.);
         let net = self.tcp.sample(dt);
         let load = gpu.and_then(|g| g.load_by_pid(dt));
-        let mut pss = HashMap::new();
+        let mut pss = HashMap::with_capacity(self.pss.len());
+        let mut cgroups = HashMap::with_capacity(self.cgroups.len());
         self.cycle = self.cycle.wrapping_add(1);
-        let hz = unsafe { libc::sysconf(libc::_SC_CLK_TCK) } as f64;
-        let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as f64;
-        let cores = std::thread::available_parallelism()
-            .map(|n| n.get())
-            .unwrap_or(1) as f64;
-        let mut new = HashMap::new();
-        let mut rows = vec![];
+        let (hz, page, cores) = sys_constants();
+        let mut new = HashMap::with_capacity(self.old.len());
+        let mut rows = Vec::with_capacity(self.old.len().max(128));
+        let mut buf = String::with_capacity(1024);
         for f in std::fs::read_dir("/proc").into_iter().flatten().flatten() {
             let Ok(pid) = f.file_name().to_string_lossy().parse::<u32>() else {
                 continue;
             };
-            let Ok(s) = std::fs::read_to_string(f.path().join("stat")) else {
+            let path = f.path();
+            if !read_into(path.join("stat"), &mut buf) {
                 continue;
-            };
-            let Some((name, t, start, rss, threads)) = parse(&s) else {
+            }
+            let Some((name, t, start, rss, threads)) = parse(&buf) else {
                 continue;
             };
             let cpu = self
                 .old
                 .get(&(pid, start))
                 .map(|last| 100. * t.saturating_sub(last.0) as f64 / (dt.max(0.01) * hz * cores));
-            // Spread expensive rollup reads across four updates.
             let cached = self.pss.get(&(pid, start)).copied().filter(|_| dt < 3.);
-            let mem = if rss == 0 {
-                0.
-            } else if cached.is_none() || pid % 4 == self.cycle % 4 {
-                std::fs::read_to_string(f.path().join("smaps_rollup"))
-                    .ok()
-                    .and_then(|s| {
-                        s.lines().find_map(|l| {
+            let sample = if let Some(pair) = reusable_pss(cached, rss, pid, self.cycle) {
+                pair
+            } else if rss == 0 {
+                (0., 0)
+            } else {
+                let fallback = rss as f64 * page / 1048576.;
+                let value = if read_into(path.join("smaps_rollup"), &mut buf) {
+                    buf.lines()
+                        .find_map(|l| {
                             l.strip_prefix("Pss:")?
                                 .split_whitespace()
                                 .next()?
                                 .parse::<f64>()
                                 .ok()
                         })
-                    })
-                    .map(|kb| kb / 1024.)
-                    .unwrap_or(rss as f64 * page / 1048576.)
-            } else {
-                cached.unwrap()
+                        .map(|kb| kb / 1024.)
+                        .unwrap_or(fallback)
+                } else {
+                    fallback
+                };
+                (value, rss)
             };
-            pss.insert((pid, start), mem);
-            let io = std::fs::read_to_string(f.path().join("io"))
-                .ok()
-                .map(|text| {
-                    text.lines()
-                        .filter_map(|s| {
-                            s.strip_prefix("read_bytes: ")
-                                .or_else(|| s.strip_prefix("write_bytes: "))?
-                                .parse::<u64>()
-                                .ok()
-                        })
-                        .sum::<u64>()
-                });
+            let mem = sample.0;
+            pss.insert((pid, start), sample);
+            let io = read_into(path.join("io"), &mut buf).then(|| {
+                buf.lines()
+                    .filter_map(|s| {
+                        s.strip_prefix("read_bytes: ")
+                            .or_else(|| s.strip_prefix("write_bytes: "))?
+                            .parse::<u64>()
+                            .ok()
+                    })
+                    .sum::<u64>()
+            });
             let disk = io.and_then(|n| {
                 Some(n.saturating_sub(self.old.get(&(pid, start))?.1?) as f64 / dt.max(0.01))
             });
             new.insert((pid, start), (t, io));
-            let cg = std::fs::read_to_string(f.path().join("cgroup")).unwrap_or_default();
-            if let Some((id, leader, gnome)) = scope(&cg) {
+            let cg_scope = if let Some(cached_cg) = self
+                .cgroups
+                .remove(&(pid, start))
+                .filter(|_| pid % 32 != self.cycle % 32)
+            {
+                cached_cg
+            } else if read_into(path.join("cgroup"), &mut buf) {
+                scope(&buf)
+            } else {
+                None
+            };
+            if let Some((ref id, leader, gnome)) = cg_scope {
                 // The entire browser may share the scope of its first web app.
                 if id == "com.google.Chrome"
                     || (gnome
@@ -127,10 +179,11 @@ impl Tracker {
                             .is_some_and(|v: &String| v == "com.google.Chrome"))
                     || !launchers.contains_key(&leader)
                 {
-                    launchers.insert(leader, id);
+                    launchers.insert(leader, id.clone());
                 }
                 scopes.insert(pid, leader);
             }
+            cgroups.insert((pid, start), cg_scope);
             let mut row = Row {
                 name,
                 key: format!("pid:{pid}:{start}"),
@@ -202,6 +255,7 @@ impl Tracker {
             }
         }
         self.pss = pss;
+        self.cgroups = cgroups;
         self.at = Some(now);
         self.old = new;
         rows
@@ -473,22 +527,15 @@ impl Model {
             filtered.into_iter().partition(|r| !r.group.is_empty());
         self.shown.clear();
         if !apps.is_empty() {
-            let mut groups: HashMap<String, Vec<Row>> = HashMap::new();
-            for r in &apps {
-                groups.entry(r.app_id.clone()).or_default().push(r.clone())
-            }
             let open = !self.closed.contains("apps");
-            self.shown.push(Row::sum(
-                format!(
-                    "Aplicaciones ({}) · {} PID",
-                    groups.len(),
-                    apps.iter().filter(|r| r.nums[0] > 0.).count()
-                ),
-                "apps".into(),
-                &apps,
-                true,
-                open,
-            ));
+            let pid_count = apps.iter().filter(|r| r.nums[0] > 0.).count();
+            let mut header = Row::sum(String::new(), "apps".into(), &apps, true, open);
+            let mut groups: HashMap<String, Vec<Row>> = HashMap::new();
+            for r in apps {
+                groups.entry(r.app_id.clone()).or_default().push(r)
+            }
+            header.name = format!("Aplicaciones ({}) · {} PID", groups.len(), pid_count);
+            self.shown.push(header);
             if open {
                 let mut parents = vec![];
                 for (name, rows) in &groups {

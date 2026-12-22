@@ -1,11 +1,20 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 use gtk::glib;
 use std::{
+    cell::RefCell,
     collections::{HashMap, HashSet},
     fs,
-    io::{Read, Seek, SeekFrom},
-    path::Path,
+    io::{BufReader, Read, Seek},
+    path::{Path, PathBuf},
+    time::SystemTime,
 };
+
+type SnssCache = HashMap<PathBuf, (Option<SystemTime>, u64, Vec<String>)>;
+type DesktopCache = HashMap<String, Option<(String, String)>>;
+thread_local! {
+    static SNSS_CACHE: RefCell<SnssCache> = RefCell::new(HashMap::new());
+    static DESKTOP_CACHE: RefCell<DesktopCache> = RefCell::new(HashMap::new());
+}
 
 fn valid(s: &str) -> bool {
     s.len() == 32 && s.bytes().all(|b| (b'a'..=b'p').contains(&b))
@@ -48,7 +57,7 @@ fn windows(mut file: impl Read + Seek) -> std::io::Result<HashSet<String>> {
             _ => {}
         }
         if skip > 0 {
-            file.seek(SeekFrom::Current(skip as i64))?;
+            file.seek_relative(skip as i64)?;
         }
     }
     Ok(open.into_values().collect())
@@ -76,6 +85,16 @@ pub fn active(pid: u32) -> Vec<(String, String, String)> {
     {
         return result;
     }
+    // Refresh launcher metadata periodically, including previously missing files.
+    thread_local! {
+        static LAST_REFRESH: RefCell<Option<std::time::Instant>> = const { RefCell::new(None) };
+    }
+    LAST_REFRESH.with(|last| {
+        if last.borrow().is_none_or(|t| t.elapsed().as_secs() >= 30) {
+            DESKTOP_CACHE.with(|cache| cache.borrow_mut().clear());
+            last.replace(Some(std::time::Instant::now()));
+        }
+    });
     if let Ok(fds) = fs::read_dir(format!("/proc/{pid}/fd")) {
         for fd in fds.flatten() {
             let Ok(path) = fs::read_link(fd.path()) else {
@@ -87,27 +106,47 @@ pub fn active(pid: u32) -> Vec<(String, String, String)> {
             let Ok(file) = fs::File::open(&path) else {
                 continue;
             };
-            if !file
-                .metadata()
-                .is_ok_and(|m| m.is_file() && m.len() <= 32 * 1024 * 1024)
-            {
+            let Ok(meta) = file.metadata() else {
+                continue;
+            };
+            if !meta.is_file() || meta.len() > 32 * 1024 * 1024 {
                 continue;
             }
-            let Ok(ids) = windows(file) else { continue };
+            let mtime = meta.modified().ok();
+            let len = meta.len();
+            let ids = SNSS_CACHE.with(|cache| {
+                let mut cache = cache.borrow_mut();
+                if let Some((cm, cl, cids)) = cache.get(&path) {
+                    if *cm == mtime && *cl == len {
+                        return Some(cids.clone());
+                    }
+                }
+                let parsed: Vec<String> = windows(BufReader::new(file)).ok()?.into_iter().collect();
+                cache.retain(|p, _| p.exists());
+                cache.insert(path.clone(), (mtime, len, parsed.clone()));
+                Some(parsed)
+            });
+            let Some(ids) = ids else { continue };
             for key in ids {
                 let desktop_id = format!("chrome-{key}-{profile}");
-                let Some(info) = desktop(&desktop_id) else {
-                    continue;
-                };
-                let Ok(name) = info.string("Desktop Entry", "Name") else {
-                    continue;
-                };
-
-                let icon = info
-                    .string("Desktop Entry", "Icon")
-                    .unwrap_or_default()
-                    .to_string();
-                result.push((desktop_id, name.to_string(), icon));
+                let entry = DESKTOP_CACHE.with(|cache| {
+                    let mut cache = cache.borrow_mut();
+                    cache
+                        .entry(desktop_id.clone())
+                        .or_insert_with(|| {
+                            let info = desktop(&desktop_id)?;
+                            let name = info.string("Desktop Entry", "Name").ok()?.to_string();
+                            let icon = info
+                                .string("Desktop Entry", "Icon")
+                                .unwrap_or_default()
+                                .to_string();
+                            Some((name, icon))
+                        })
+                        .clone()
+                });
+                if let Some((name, icon)) = entry {
+                    result.push((desktop_id, name, icon));
+                }
             }
         }
     }
