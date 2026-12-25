@@ -1,0 +1,115 @@
+name: Publicar versión
+on:
+  push:
+    tags: ['v*.*.*']
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Etiqueta de versión (ejemplo v1.2.3)'
+        type: string
+        required: true
+      prueba:
+        description: 'Solo compilar y comprobar, sin crear etiqueta ni Release'
+        type: boolean
+        default: false
+permissions:
+  contents: read
+concurrency:
+  group: release-${{ inputs.version || github.ref_name }}
+  cancel-in-progress: false
+jobs:
+  preparar:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    outputs:
+      tag: ${{ steps.validar.outputs.tag }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - id: validar
+        name: Verificar versión y procedencia
+        env:
+          TAG: ${{ inputs.version || github.ref_name }}
+        run: |
+          set -euo pipefail
+          [[ "$TAG" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]] || { echo 'Usa vX.Y.Z'; exit 1; }
+          if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then
+            [[ "$GITHUB_REF" == refs/heads/main ]] || { echo 'Selecciona main'; exit 1; }
+          else
+            [[ "$GITHUB_REF" == "refs/tags/$TAG" ]]
+          fi
+          git merge-base --is-ancestor HEAD origin/main || { echo 'El commit debe pertenecer a main'; exit 1; }
+          if git show-ref --verify --quiet "refs/tags/$TAG"; then
+            [[ "$(git rev-parse "refs/tags/$TAG^{commit}")" == "$(git rev-parse HEAD)" ]] || { echo 'La etiqueta apunta a otro commit'; exit 1; }
+          fi
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+  compilar:
+    needs: preparar
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    env:
+      TAG: ${{ needs.preparar.outputs.tag }}
+      CARGO_BUILD_JOBS: '2'
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Compilar, probar y empaquetar
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p entregas
+          base="${GITHUB_REPOSITORY#*/}-$TAG"
+          sudo apt-get update
+          sudo apt-get install -y libgtk-4-dev pkg-config
+          cargo test --locked --release
+          cargo build --locked --release
+          mkdir "$base"
+          cp README.md mission-center-randy-lite.svg COPYING "$base/"
+          cp target/release/mission-center-randy-lite "$base/"
+          sed 's/if \[\[ .*--prebuilt.*; then/if false; then/' install.sh > "$base/install.sh"
+          chmod +x "$base/install.sh"
+          bash -n "$base/install.sh"
+          HOME="$(mktemp -d)" bash "$base/install.sh"
+          tar -czf "entregas/$base-linux-x86_64.tar.gz" "$base"
+          cd entregas
+          sha256sum -- * > SHA256SUMS
+          sha256sum -c SHA256SUMS
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: paquetes
+          path: entregas/
+          if-no-files-found: error
+          retention-days: 7
+          compression-level: 0
+  publicar:
+    needs: [preparar, compilar]
+    if: github.event_name == 'push' || !inputs.prueba
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        with:
+          name: paquetes
+          path: entregas
+      - name: Publicar sin reemplazar versiones anteriores
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ needs.preparar.outputs.tag }}
+        run: |
+          set -euo pipefail
+          (cd entregas && sha256sum -c SHA256SUMS)
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "::error::El Release $TAG ya existe"
+            exit 1
+          fi
+          if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]] && ! gh api "repos/$GH_REPO/git/ref/tags/$TAG" --silent 2>/dev/null; then
+            gh api -X POST "repos/$GH_REPO/git/refs" -f ref="refs/tags/$TAG" -f sha="$GITHUB_SHA" --silent
+          fi
+          [[ "$(gh api "repos/$GH_REPO/commits/refs/tags/$TAG" --jq .sha)" == "$GITHUB_SHA" ]] || { echo 'Revisa el commit de la etiqueta'; exit 1; }
+          gh release create "$TAG" --verify-tag --generate-notes --title "${GH_REPO#*/} $TAG" entregas/*
