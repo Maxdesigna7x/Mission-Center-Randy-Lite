@@ -1,4 +1,4 @@
-# Mission Center Randy Lite · 0.6.0
+# Mission Center Randy Lite · 0.7.0
 
 Prototipo independiente para Linux x86-64. La interfaz usa Rust, GTK4 y Cairo. La ventana tiene fondo #181818 y controles propios. No necesita Libadwaita ni inicia Magpie. Si existe una selección explícita de GSK_RENDERER, la respeta.
 
@@ -23,7 +23,13 @@ El instalador compila la aplicación y la instala para tu usuario en `~/.local/b
 
 ## Alcance
 
-Usa /proc y /sys. La GPU se consulta con NVML, con alternativas para nvidia-smi y AMD. Los sensores sin acceso pueden mostrarse con un guion. Se detectan dispositivos al arrancar. Si Resource Sidebar está activa y su historial es reciente, se cargan hasta 60 muestras de CPU, memoria y GPU. El resto de las gráficas se llena mientras la ventana está abierta. El menú ⋮ permite elegir 0,25, 0,5, 1, 2 o 5 segundos y activar o desactivar el suavizado. Se guardan ambos ajustes. Por defecto se actualiza cada medio segundo con suavizado. Las gráficas conservan una ventana de 60 segundos. Para desplazar la curva entre mediciones se muestra con un intervalo de retraso. Las cifras muestran la última lectura. Las temperaturas de disco se leen cada 4 segundos. Cuando falta una lectura de hwmon, se consulta SMART mediante UDisks como máximo cada 30 segundos.
+Usa /proc y /sys. Con varias GPU, se consulta el dispositivo principal de Wayland cada cinco segundos. Si no está disponible, se prioriza una salida activa y después la GPU de arranque. Al cambiar de dispositivo, se limpia su historial.
+
+- NVIDIA usa NVML por dirección PCI o nvidia-smi. Las Radeon con AMDGPU leen los sensores de Linux. La VRAM se dibuja desde cero hasta la capacidad total detectada.
+- Para las integradas Intel y las APU Ryzen identificadas por AMDGPU, se indica memoria compartida y se grafica la frecuencia. En Intel, la carga puede ser una estimación del motor de renderizado de los clientes accesibles. El detalle por proceso requiere NVIDIA.
+- Los sensores y la identificación de las APU dependen del controlador y los permisos del nodo de renderizado. Las lecturas ausentes se muestran con un guion.
+
+Si Resource Sidebar está activa y su historial es reciente, se cargan hasta 60 muestras de CPU, memoria y GPU. El resto de las gráficas se llena mientras la ventana está abierta. El menú ⋮ permite elegir 0,25, 0,5, 1, 2 o 5 segundos y activar o desactivar el suavizado. Se guardan ambos ajustes. Por defecto se actualiza cada medio segundo con suavizado. Las gráficas conservan una ventana de 60 segundos. Para desplazar la curva entre mediciones se muestra con un intervalo de retraso. Las cifras muestran la última lectura. Las temperaturas de disco se leen cada 4 segundos. Cuando falta una lectura de hwmon, se consulta SMART mediante UDisks como máximo cada 30 segundos.
 
 La memoria usa datos de udev. El Wi-Fi consulta nmcli sin escanear y la dirección se obtiene con ip. La telemetría ampliada de GPU y la VRAM por PID requieren NVML compatible.
 

@@ -1,6 +1,6 @@
 [package]
 name = "mission-center-randy-lite"
-version = "0.6.0"
+version = "0.7.0"
 edition = "2021"
 license = "GPL-3.0-or-later"
 
@@ -10,6 +10,8 @@ serde_json = "1"
 libloading = "0.8"
 glob = "0.3"
 libc = "0.2"
+wayland-client = "0.31"
+wayland-protocols = { version = "0.32", features = ["client"] }
 
 [profile.release]
 opt-level = 3

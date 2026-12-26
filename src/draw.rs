@@ -323,6 +323,11 @@ fn graph(
     let _ = c.stroke();
 }
 fn maximum(d: &Device, n: usize) -> f64 {
+    if d.id == "gpu" && n == 1 {
+        if let Some(total) = d.vram_total_mib {
+            return total as f64 / 1024.;
+        }
+    }
     if (n == 0 && d.color != NET) || d.id == "cpu" || d.graphs[n] == "Temperatura" {
         100.
     } else {
@@ -421,7 +426,17 @@ pub fn detail(c: &C, w: f64, h: f64, d: &Device, frame: Frame) {
             pct(val)
         } else if d.graphs[i] == "Temperatura" {
             val.map(|v| format!("{v:.0} °C")).unwrap_or("—".into())
-        } else if d.id == "mem" || d.id == "gpu" {
+        } else if d.graphs[i] == "Frecuencia GPU" {
+            val.map(|v| format!("{v:.2} GHz")).unwrap_or("—".into())
+        } else if d.id == "gpu" && i == 1 {
+            match (val, d.vram_total_mib) {
+                (Some(used), Some(total)) if cw >= 265. => {
+                    format!("{used:.1} / {:.1} GiB", total as f64 / 1024.)
+                }
+                (_, Some(total)) => format!("{:.1} GiB", total as f64 / 1024.),
+                _ => "—".into(),
+            }
+        } else if d.id == "mem" {
             val.map(|v| format!("{v:.1} GiB")).unwrap_or("—".into())
         } else {
             val.map(rate).unwrap_or("—".into())
@@ -451,6 +466,23 @@ pub fn detail(c: &C, w: f64, h: f64, d: &Device, frame: Frame) {
         }
         let _ = c.restore();
     }
+}
+
+#[test]
+fn vram_scale_tracks_capacity_not_recent_usage() {
+    let mut gpu = Device::default();
+    gpu.id = "gpu".into();
+    gpu.graphs = vec!["Uso de GPU", "Memoria de vídeo", "Temperatura"];
+    gpu.lines = vec![Line::new(); 3];
+    gpu.vram_total_mib = Some(12288);
+    for used in [1., 11., 0.5] {
+        gpu.lines[1].push_back((0., used));
+        assert_eq!(maximum(&gpu, 1), 12.);
+    }
+    gpu.vram_total_mib = Some(8192);
+    assert_eq!(maximum(&gpu, 1), 8.);
+    assert_eq!(maximum(&gpu, 0), 100.);
+    assert_eq!(maximum(&gpu, 2), 100.);
 }
 
 #[test]

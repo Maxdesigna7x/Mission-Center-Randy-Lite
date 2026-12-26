@@ -596,7 +596,7 @@ fn worker(
     mut ms: u64,
 ) {
     let mut tracker = lists::Tracker::default();
-    let mut gpu = None;
+    let mut gpu = gpu::Sampler::default();
     let mut page = 0;
     let mut count = 0;
     let mut next = Instant::now();
@@ -623,14 +623,8 @@ fn worker(
         }
         if Instant::now() >= next || count == 0 {
             next = Instant::now() + Duration::from_millis(ms);
-            if count == 0 {
-                gpu = gpu::Nvidia::open();
-                let g = data::gpu_sample(&gpu);
-                monitor.update(Some(&g), true)
-            } else {
-                let g = data::gpu_sample(&gpu);
-                monitor.update(Some(&g), false)
-            }
+            let g = gpu.sample();
+            monitor.update(Some(&g), count == 0);
             if tx.send(Update::Dev(monitor.devices.clone())).is_err() {
                 break;
             }
@@ -639,7 +633,7 @@ fn worker(
         }
         if page == 1 {
             if tx
-                .send(Update::List(1, tracker.processes(gpu.as_ref())))
+                .send(Update::List(1, tracker.processes(gpu.nvidia.as_ref())))
                 .is_err()
             {
                 break;
@@ -1244,20 +1238,21 @@ mod perf_bench {
         );
 
         let t0 = Instant::now();
-        let gpu = gpu::Nvidia::open();
+        let mut gpu = gpu::Sampler::default();
+        gpu.sample();
         println!(
-            "gpu::Nvidia::open()                : {} (present={})",
+            "gpu::Sampler startup                : {} (present={})",
             fmt_us(t0.elapsed()),
-            gpu.is_some()
+            gpu.nvidia.is_some()
         );
 
         let t0 = Instant::now();
-        let mut g = data::gpu_sample(&gpu);
+        let mut g = gpu.sample();
         let first_gpu = t0.elapsed();
         let mut gpu_times = Vec::new();
         for _ in 0..20 {
             let t = Instant::now();
-            g = data::gpu_sample(&gpu);
+            g = gpu.sample();
             gpu_times.push(t.elapsed());
         }
         let gpu_avg = gpu_times.iter().sum::<Duration>() / gpu_times.len() as u32;
@@ -1267,7 +1262,7 @@ mod perf_bench {
             fmt_us(gpu_avg)
         );
 
-        if let Some(ref nv) = gpu {
+        if let Some(ref nv) = gpu.nvidia {
             let mut p_times = Vec::new();
             let mut l_times = Vec::new();
             for _ in 0..20 {
@@ -1313,7 +1308,7 @@ mod perf_bench {
 
         let mut tracker = lists::Tracker::default();
         let t0 = Instant::now();
-        let rows1 = tracker.processes(gpu.as_ref());
+        let rows1 = tracker.processes(gpu.nvidia.as_ref());
         println!(
             "Tracker::processes (cold, {} rows): {}",
             rows1.len(),
@@ -1323,7 +1318,7 @@ mod perf_bench {
         let mut proc_times = Vec::new();
         for _ in 0..8 {
             let t = Instant::now();
-            let _ = tracker.processes(gpu.as_ref());
+            let _ = tracker.processes(gpu.nvidia.as_ref());
             proc_times.push(t.elapsed());
         }
         let proc_avg = proc_times.iter().sum::<Duration>() / proc_times.len() as u32;

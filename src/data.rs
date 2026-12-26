@@ -150,6 +150,8 @@ pub struct Device {
     pub color: u32,
     pub ink: u32,
     pub lines: Vec<Line>,
+    pub vram_total_mib: Option<u64>,
+    gpu_identity: String,
     pub stamp: f64,
     pub value: String,
     pub sub: String,
@@ -157,6 +159,84 @@ pub struct Device {
     pub graphs: Vec<&'static str>,
 }
 impl Device {
+    fn apply_gpu(&mut self, g: &gpu::GpuSample) {
+        let d = self;
+        if d.gpu_identity != g.identity {
+            if !d.gpu_identity.is_empty() || d.model != g.name {
+                d.lines.iter_mut().for_each(Line::clear);
+            }
+            d.vram_total_mib = None;
+            d.gpu_identity.clone_from(&g.identity);
+        }
+        d.graphs[1] = if g.integrated {
+            "Frecuencia GPU"
+        } else {
+            "Memoria de vídeo"
+        };
+        if !g.name.is_empty() {
+            d.model.clone_from(&g.name);
+        }
+        if let Some(v) = g.usage {
+            d.push(0, v)
+        }
+        d.value = pct(g.usage);
+        let t = temp(g.temperature);
+        if let Some(v) = g.temperature {
+            d.push(2, v)
+        }
+        let used = g.used_mib;
+        // Keep the last valid capacity across transient driver read failures.
+        if let Some(total) = g.total_mib.filter(|&m| m > 0) {
+            d.vram_total_mib = Some(total);
+        }
+        let total = d.vram_total_mib;
+
+        if g.integrated {
+            if let Some(mhz) = g.core {
+                d.push(1, mhz / 1000.);
+            }
+        } else if let Some(v) = used {
+            d.push(1, v as f64 / 1024.)
+        }
+        let size = |x: Option<u64>| x.map(|m| gib(m * 1048576)).unwrap_or("—".into());
+        let short = d
+            .model
+            .trim_start_matches("NVIDIA ")
+            .trim_start_matches("GeForce ");
+        d.sub = if let Some(n) = total {
+            format!("{} {:.0}GB", short, n as f64 / 1024.)
+        } else {
+            short.into()
+        };
+        let metric = |val: Option<f64>, unit: &str| {
+            val.map(|v| {
+                if unit == "W" {
+                    format!("{:.1} W", v / 1000.)
+                } else {
+                    format!("{:.2} GHz", v / 1000.)
+                }
+            })
+            .unwrap_or("—".into())
+        };
+        d.fields = vec![
+            ("Reloj", metric(g.core, "GHz")),
+            ("Consumo", metric(g.power, "W")),
+            if g.integrated {
+                ("Memoria gráfica", "Compartida".into())
+            } else {
+                ("VRAM en uso", size(used))
+            },
+            ("Reloj de memoria", metric(g.vram, "GHz")),
+            ("Temperatura", t),
+            ("Límite de potencia", metric(g.limit, "W")),
+            if g.integrated {
+                ("Tipo de GPU", "Integrada".into())
+            } else {
+                ("VRAM total", size(total))
+            },
+            ("Máx. de memoria", metric(g.max_vram, "GHz")),
+        ];
+    }
     pub fn net_strength(&self) -> u32 {
         self.net[1].trim_end_matches('%').parse().unwrap_or(0)
     }
@@ -506,7 +586,10 @@ impl Monitor {
                     dev[1].push(1, (total - used) / 1073741824.);
                 }
             }
-            if let Some(v) = point["gpu"].as_f64() {
+            if let Some(v) = point["gpu"]
+                .as_f64()
+                .filter(|_| point["name"].as_str() == Some(gpu_name))
+            {
                 dev.last_mut().unwrap().push(0, v)
             }
         }
@@ -664,54 +747,7 @@ impl Monitor {
                 "gpu" => {
                     d.value = pct(d.last(0));
                     if let Some(g) = gpu {
-                        if !g.name.is_empty() {
-                            d.model.clone_from(&g.name);
-                        }
-                        if let Some(v) = g.usage {
-                            d.push(0, v)
-                        }
-                        d.value = pct(g.usage);
-                        let t = temp(g.temperature);
-                        if let Some(v) = g.temperature {
-                            d.push(2, v)
-                        }
-                        let used = g.used_mib;
-                        let total = g.total_mib;
-
-                        if let Some(v) = used {
-                            d.push(1, v as f64 / 1024.)
-                        }
-                        let size =
-                            |x: Option<u64>| x.map(|m| gib(m * 1048576)).unwrap_or("—".into());
-                        let short = d
-                            .model
-                            .trim_start_matches("NVIDIA ")
-                            .trim_start_matches("GeForce ");
-                        d.sub = if let Some(n) = total {
-                            format!("{} {:.0}GB", short, n as f64 / 1024.)
-                        } else {
-                            short.into()
-                        };
-                        let metric = |val: Option<f64>, unit: &str| {
-                            val.map(|v| {
-                                if unit == "W" {
-                                    format!("{:.1} W", v / 1000.)
-                                } else {
-                                    format!("{:.2} GHz", v / 1000.)
-                                }
-                            })
-                            .unwrap_or("—".into())
-                        };
-                        d.fields = vec![
-                            ("Reloj", metric(g.core, "GHz")),
-                            ("Consumo", metric(g.power, "W")),
-                            ("VRAM en uso", size(used)),
-                            ("Reloj de memoria", metric(g.vram, "GHz")),
-                            ("Temperatura", t),
-                            ("Límite de potencia", metric(g.limit, "W")),
-                            ("VRAM total", size(total)),
-                            ("Máx. de memoria", metric(g.max_vram, "GHz")),
-                        ];
+                        d.apply_gpu(g);
                     } else {
                         d.sub = d.model.clone()
                     }
@@ -806,9 +842,6 @@ impl Monitor {
         }
     }
 }
-pub fn gpu_sample(g: &Option<gpu::Nvidia>) -> gpu::GpuSample {
-    gpu::sample(g)
-}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -880,4 +913,50 @@ fn smart_readings(dump: &str) -> HashMap<String, f64> {
 fn smart_units() {
     let m=smart_readings("/org/freedesktop/UDisks2/block_devices/sda:\n Drive: '/drive/a'\n/drive/a:\n SmartTemperature: 310.0");
     assert_eq!(m["sda"].round(), 37.);
+}
+
+#[test]
+fn gpu_change_resets_capacity_and_history() {
+    let mut d = Device::new(
+        "gpu",
+        "GPU",
+        "",
+        GREEN,
+        vec!["Uso de GPU", "Memoria de vídeo", "Temperatura"],
+    );
+    let mut nv = gpu::GpuSample {
+        identity: "01:00.0".into(),
+        name: "NVIDIA".into(),
+        total_mib: Some(12288),
+        used_mib: Some(1024),
+        usage: Some(39.),
+        temperature: Some(42.),
+        ..Default::default()
+    };
+    d.apply_gpu(&nv);
+    nv.total_mib = None;
+    d.apply_gpu(&nv);
+    assert_eq!(d.vram_total_mib, Some(12288));
+    assert_eq!(d.last(1), Some(1.));
+    let intel = gpu::GpuSample {
+        identity: "00:02.0".into(),
+        name: "Intel UHD".into(),
+        integrated: true,
+        core: Some(750.),
+        ..Default::default()
+    };
+    d.apply_gpu(&intel);
+    assert_eq!(d.vram_total_mib, None);
+    assert_eq!(d.sub, "Intel UHD");
+    assert_eq!(d.last(0), None);
+    assert_eq!(d.last(2), None);
+    assert_eq!(d.last(1), Some(0.75));
+    assert_eq!(d.lines[1].len(), 1);
+    assert_eq!(d.graphs[1], "Frecuencia GPU");
+    assert!(!d.fields.iter().any(|(k, _)| k.contains("VRAM")));
+    nv.total_mib = Some(12288);
+    d.apply_gpu(&nv);
+    assert_eq!(d.graphs[1], "Memoria de vídeo");
+    assert_eq!(d.lines[1].len(), 1);
+    assert_eq!(d.vram_total_mib, Some(12288));
 }
