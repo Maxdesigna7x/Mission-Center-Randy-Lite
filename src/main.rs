@@ -1224,6 +1224,48 @@ mod perf_bench {
         }
     }
 
+    fn fmt_stats(samples: &[Duration]) -> String {
+        let mut sorted = samples.to_vec();
+        sorted.sort();
+        let avg = samples.iter().sum::<Duration>() / samples.len() as u32;
+        let p50 = sorted[sorted.len() / 2];
+        let p95_idx = ((sorted.len() - 1) as f64 * 0.95).round() as usize;
+        let p95 = sorted[p95_idx.min(sorted.len() - 1)];
+        let max = *sorted.last().unwrap();
+        format!(
+            "avg {} | p50 {} | p95 {} | max {}",
+            fmt_us(avg),
+            fmt_us(p50),
+            fmt_us(p95),
+            fmt_us(max)
+        )
+    }
+
+    #[test]
+    fn cairo_detail_and_mini_render_offscreen() {
+        let mut mon = Monitor::new();
+        let dev = &mut mon.devices[0];
+        let base_t = dev.stamp;
+        for k in 0..10 {
+            let st = base_t + k as f64 * 0.5;
+            dev.stamp = st;
+            for l in &mut dev.lines {
+                l.push_back((st, (k * 10) as f64));
+            }
+        }
+        let frame = draw::Frame {
+            time: dev.stamp,
+            smooth: true,
+        };
+        let surf = gtk::cairo::ImageSurface::create(gtk::cairo::Format::ARgb32, 320, 200).unwrap();
+        let ctx = gtk::cairo::Context::new(&surf).unwrap();
+        draw::detail(&ctx, 320., 200., dev, frame);
+
+        let mini = gtk::cairo::ImageSurface::create(gtk::cairo::Format::ARgb32, 80, 58).unwrap();
+        let mini_ctx = gtk::cairo::Context::new(&mini).unwrap();
+        draw::mini(&mini_ctx, 80, 58, dev, frame);
+    }
+
     #[test]
     #[ignore]
     fn run_all_benchmarks() {
@@ -1296,14 +1338,9 @@ mod perf_bench {
             mon.update(Some(&g), false);
             upd_times.push(t.elapsed());
         }
-        let upd_avg = upd_times.iter().sum::<Duration>() / upd_times.len() as u32;
-        let upd_min = *upd_times.iter().min().unwrap();
-        let upd_max = *upd_times.iter().max().unwrap();
         println!(
-            "Monitor::update (normal) avg/min/mx: {} / {} / {}",
-            fmt_us(upd_avg),
-            fmt_us(upd_min),
-            fmt_us(upd_max)
+            "Monitor::update (normal, 20)       : {}",
+            fmt_stats(&upd_times)
         );
 
         let mut tracker = lists::Tracker::default();
@@ -1321,8 +1358,10 @@ mod perf_bench {
             let _ = tracker.processes(gpu.nvidia.as_ref());
             proc_times.push(t.elapsed());
         }
-        let proc_avg = proc_times.iter().sum::<Duration>() / proc_times.len() as u32;
-        println!("Tracker::processes (warm, avg 8)   : {}", fmt_us(proc_avg));
+        println!(
+            "Tracker::processes (warm, 8)       : {}",
+            fmt_stats(&proc_times)
+        );
 
         let mut cpu_dev = mon.devices[0].clone();
         let base_t = cpu_dev.stamp;

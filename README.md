@@ -59,7 +59,10 @@ cargo test --release --locked
 ./target/release/mission-center-randy-lite --check
 ./target/release/mission-center-randy-lite --bench
 cargo test --release --locked run_all_benchmarks -- --ignored --nocapture
+./tools/bench.sh --rounds 7 --idle-secs 5 --csv bench_lite.csv
 ```
+
+El script `./tools/bench.sh` automatiza los micro-benchmarks de muestreo/procesos/Cairo, mide el arranque en múltiples rondas (min, mediana, promedio y p95) y evalúa el consumo propio en reposo (`%CPU`, `RSS` y `PSS`).
 
 El modo --check requiere una sesión gráfica y servicios de systemd. Prueba las pestañas, búsquedas, selección de dispositivos y pausa. El modo --bench imprime el tiempo entre la entrada en main y la señal after-paint del primer cuadro. La detección detallada de la GPU comienza después de ese cuadro.
 
