@@ -1,5 +1,8 @@
 # Mission Center Randy Lite · 0.7.0
 
+> [!IMPORTANT]
+> Esta versión ya no recibe mantenimiento. Las correcciones y mejoras se publican en **[Mission Center Zero](https://github.com/Maxdesigna7x/Mission-Center-Zero)**. Si vas a instalar la aplicación, usa esa versión.
+
 Prototipo independiente para Linux x86-64. La interfaz usa Rust, GTK4 y Cairo. La ventana tiene fondo #181818 y controles propios. No necesita Libadwaita ni inicia Magpie. Si existe una selección explícita de GSK_RENDERER, la respeta.
 
 ![Mission Center Randy Lite con las gráficas de CPU y el panel de dispositivos](capturas/rendimiento.png)
