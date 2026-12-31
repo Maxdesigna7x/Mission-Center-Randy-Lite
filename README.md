@@ -2,6 +2,8 @@
 
 Prototipo independiente para Linux x86-64. La interfaz usa Rust, GTK4 y Cairo. La ventana tiene fondo #181818 y controles propios. No necesita Libadwaita ni inicia Magpie. Si existe una selección explícita de GSK_RENDERER, la respeta.
 
+![Mission Center Randy Lite con las gráficas de CPU y el panel de dispositivos](capturas/rendimiento.png)
+
 ## Instalación
 
 Necesitas Rust, Cargo, pkg-config, las bibliotecas de desarrollo de GTK4 y un compilador de C.
